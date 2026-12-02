@@ -1,0 +1,230 @@
+"""Unit and integration tests for Unified RunGuard in JobSearchAgent."""
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from langchain_core.tools import tool
+
+from jobsearchagent.agent import (
+    DuplicateCallBlocker,
+    JobSearchAgent,
+    RunGuard,
+    extract_requested_jobs_count,
+)
+
+
+def test_extract_requested_jobs_count():
+    """Verify query parsing correctly extracts requested job counts or flags unbounded requests."""
+    assert extract_requested_jobs_count("Find junior AI engineer in Bengaluru") == 1
+    assert extract_requested_jobs_count("Find 10 AI jobs in Remote") == 10
+    assert extract_requested_jobs_count("Find 25 LLM engineer roles") == 25
+    assert extract_requested_jobs_count("Find 5 positions in Hyderabad") == 5
+    assert extract_requested_jobs_count("Search all jobs for RAG engineer") == 999
+    assert extract_requested_jobs_count("Get every job available") == 999
+
+
+def test_runguard_initialization_and_dynamic_steps():
+    """Verify dynamic step scaling and HITL budget caps."""
+    # 1 job requested
+    guard_1 = RunGuard(target_jobs=1)
+    assert guard_1.requested_jobs == 1
+    assert guard_1.capped_jobs == 1
+    assert guard_1.max_steps == 8
+    assert not guard_1.requires_hitl_expansion
+
+    # 5 jobs requested
+    guard_5 = RunGuard(target_jobs=5)
+    assert guard_5.requested_jobs == 5
+    assert guard_5.capped_jobs == 5
+    assert guard_5.max_steps == 12  # max(8, int(5 * 2.5)) = 12
+    assert not guard_5.requires_hitl_expansion
+
+    # 10 jobs requested
+    guard_10 = RunGuard(target_jobs=10)
+    assert guard_10.requested_jobs == 10
+    assert guard_10.capped_jobs == 10
+    assert guard_10.max_steps == 25  # max(8, int(10 * 2.5)) = 25
+    assert not guard_10.requires_hitl_expansion
+
+    # 25 jobs requested -> HITL cap triggers at 10
+    guard_25 = RunGuard(target_jobs=25)
+    assert guard_25.requested_jobs == 25
+    assert guard_25.capped_jobs == 10
+    assert guard_25.max_steps == 25
+    assert guard_25.requires_hitl_expansion
+    hitl_status = guard_25.get_hitl_status()
+    assert hitl_status["requires_expansion"] is True
+    assert hitl_status["capped_jobs"] == 10
+    assert hitl_status["requested_jobs"] == 25
+
+
+@pytest.mark.asyncio
+async def test_runguard_deduplication():
+    """Verify duplicate tool calls with identical arguments are intercepted and returned from cache."""
+    call_counter = 0
+
+    @tool
+    def sample_search(query: str) -> str:
+        """Search tool for testing."""
+        nonlocal call_counter
+        call_counter += 1
+        return f"Results for: {query} (call #{call_counter})"
+
+    guard = RunGuard()
+    guarded_tool = guard.wrap_tool(sample_search)
+
+    # First call
+    res1 = await guarded_tool.ainvoke({"query": "python ai"})
+    assert "call #1" in res1
+    assert call_counter == 1
+
+    # Identical call -> must be intercepted
+    res2 = await guarded_tool.ainvoke({"query": "python ai"})
+    assert "call #1" in res2  # returns cached result
+    assert call_counter == 1  # underlying tool was NOT called again
+
+    # Different call
+    res3 = await guarded_tool.ainvoke({"query": "django engineer"})
+    assert "call #2" in res3
+    assert call_counter == 2
+
+    # Reset cache
+    guard.reset()
+    res4 = await guarded_tool.ainvoke({"query": "python ai"})
+    assert "call #3" in res4
+    assert call_counter == 3
+
+
+@pytest.mark.asyncio
+async def test_runguard_tpm_pacing(monkeypatch):
+    """Verify rolling 60s sliding window records usage and paces when approaching TPM limit."""
+    guard = RunGuard(tpm_limit=2000, tpm_safety_buffer=500)  # threshold = 1500 tokens
+    mock_sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", mock_sleep)
+
+    # Record 1000 tokens (usage = 1000 <= 1500)
+    guard.record_tokens(1000)
+    assert len(guard.token_window) == 1
+
+    # pace_tokens with 200 estimated tokens (total 1200 <= 1500) -> should not sleep
+    await guard.pace_tokens(estimated_tokens=200)
+    assert mock_sleep.call_count == 0
+
+    # Record another 400 tokens (usage = 1400)
+    guard.record_tokens(400)
+
+    # Next check with 300 tokens pushes total to 1700 > 1500 -> triggers pacing cooldown
+    await guard.pace_tokens(estimated_tokens=300)
+    assert mock_sleep.call_count == 1
+    # Slept for positive cooldown time <= 15s
+    slept_duration = mock_sleep.call_args[0][0]
+    assert 0 < slept_duration <= 15.0
+
+
+def test_backwards_compatibility():
+    """Verify DuplicateCallBlocker is an alias of RunGuard and agent maintains legacy attributes."""
+    assert DuplicateCallBlocker is RunGuard
+    agent = JobSearchAgent()
+    assert hasattr(agent, "duplicate_blocker")
+    assert hasattr(agent, "runguard")
+    assert hasattr(agent, "checkpointer")
+    assert hasattr(agent, "aresume")
+    assert hasattr(agent, "resume")
+
+
+@pytest.mark.asyncio
+async def test_runguard_langgraph_native_interrupt_and_resume():
+    """Verify RunGuard save_job_to_csv integrates with LangGraph interrupt and Command(resume)."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command
+    from typing_extensions import TypedDict
+
+    saved_jobs = []
+
+    @tool
+    def save_job_to_csv(title: str, company: str) -> str:
+        """Save job to CSV."""
+        saved_jobs.append({"title": title, "company": company})
+        return f"Saved {title} at {company}"
+
+    guard = RunGuard(require_save_approval=True)
+    guarded_save = guard.wrap_tool(save_job_to_csv)
+
+    class SimpleState(TypedDict):
+        query: str
+        result: str
+
+    async def tool_node(state: SimpleState):
+        res = await guarded_save.ainvoke({"title": "AI Engineer", "company": "Acme"})
+        return {"result": res}
+
+    builder = StateGraph(SimpleState)
+    builder.add_node("save_node", tool_node)
+    builder.add_edge(START, "save_node")
+    builder.add_edge("save_node", END)
+
+    checkpointer = MemorySaver()
+    graph = builder.compile(checkpointer=checkpointer)
+
+    thread_id = "test-thread-101"
+    config = {"configurable": {"thread_id": thread_id}}
+
+    # 1. Run until interrupt
+    output1 = await graph.ainvoke({"query": "save job"}, config=config)
+    assert "__interrupt__" in output1
+    interrupt_payload = output1["__interrupt__"][0].value
+    assert interrupt_payload["action"] == "save_job_to_csv"
+    assert "AI Engineer" in interrupt_payload["prompt"]
+    assert len(saved_jobs) == 0  # Not saved yet
+
+    # 2. Resume with user approval
+    output2 = await graph.ainvoke(Command(resume={"approved": True}), config=config)
+    assert len(saved_jobs) == 1
+    assert saved_jobs[0]["title"] == "AI Engineer"
+    assert "Saved AI Engineer at Acme" in output2["result"]
+
+
+@pytest.mark.asyncio
+async def test_runguard_langgraph_native_interrupt_rejection():
+    """Verify user can decline save via Command(resume={'approved': False})."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command
+    from typing_extensions import TypedDict
+
+    saved_jobs = []
+
+    @tool
+    def save_job_to_csv(title: str, company: str) -> str:
+        """Save job to CSV."""
+        saved_jobs.append({"title": title, "company": company})
+        return f"Saved {title} at {company}"
+
+    guard = RunGuard(require_save_approval=True)
+    guarded_save = guard.wrap_tool(save_job_to_csv)
+
+    class SimpleState(TypedDict):
+        result: str
+
+    async def tool_node(state: SimpleState):
+        res = await guarded_save.ainvoke({"title": "Senior AI Lead", "company": "BigCorp"})
+        return {"result": res}
+
+    builder = StateGraph(SimpleState)
+    builder.add_node("save_node", tool_node)
+    builder.add_edge(START, "save_node")
+    builder.add_edge("save_node", END)
+
+    graph = builder.compile(checkpointer=MemorySaver())
+    config = {"configurable": {"thread_id": "test-thread-102"}}
+
+    # Trigger interrupt
+    output1 = await graph.ainvoke({}, config=config)
+    assert "__interrupt__" in output1
+
+    # Human says NO
+    output2 = await graph.ainvoke(Command(resume={"approved": False}), config=config)
+    assert len(saved_jobs) == 0  # Rejected, not saved
+    assert "Save aborted by user" in output2["result"]

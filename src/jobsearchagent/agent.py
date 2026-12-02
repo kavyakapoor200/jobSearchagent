@@ -1,14 +1,19 @@
-"""LangGraph Job-Search Agent with MCP Tool Support.
+"""LangGraph Job-Search Agent with MCP Tool Support and Unified RunGuard.
 
-Single agent implementation using LangGraph, Groq LLM, Firecrawl MCP tools
-and Filesystem CSV tools as specified in Project Spec Section 4 & 5.
+Single agent implementation using LangGraph, Groq LLM, Firecrawl MCP tools,
+JobStore MCP tools, and Unified RunGuard (Proactive TPM Pacing, HITL Budget,
+Dynamic Steps, and Deduplication).
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -16,10 +21,22 @@ from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_groq import ChatGroq
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.prebuilt import create_react_agent
+from langgraph.types import Command, interrupt
 
 from jobsearchagent.csv_tools import get_filesystem_csv_tools, set_active_csv_path
 from jobsearchagent.mcp_tools import load_firecrawl_mcp_tools, load_mcp_agent_tools
+from jobsearchagent.observability import (
+    build_langfuse_metadata,
+    create_langfuse_handler,
+    flush_langfuse,
+    record_guardrail_event,
+    record_run_scores,
+    resolve_trace_url,
+)
+
+logger = logging.getLogger("jobsearchagent.agent")
 
 ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
@@ -130,70 +147,291 @@ def build_phase2_system_prompt(profile: Optional[Dict[str, Any]] = None) -> str:
     return prompt
 
 
-class DuplicateCallBlocker:
-    """Tracks and intercepts duplicate tool calls within a single execution run.
+def extract_requested_jobs_count(text: str) -> int:
+    """Extract requested job count from query, defaulting to 1."""
+    lower = text.lower()
+    if any(phrase in lower for phrase in ["all jobs", "every job", "all listings", "unbounded", "as many as possible"]):
+        return 999  # indicates unbounded query
 
-    Adheres to the runtime duplicate blocker rule: key = tool name + sorted args.
-    Returns cached result on repeat calls to avoid redundant network / MCP executions.
+    # Matches "10 jobs", "10 AI jobs", "25 LLM engineer roles", "5 positions"
+    match = re.search(r"\b(\d+)\s*(?:[a-z\-_/]+\s+){0,3}(?:jobs?|roles?|positions?|openings?|postings?)\b", lower)
+    if match:
+        try:
+            return max(1, int(match.group(1)))
+        except ValueError:
+            pass
+    return 1
+
+
+class RunGuard:
+    """Unified Runtime Guardrail for JobSearchAgent with native LangGraph HITL support.
+
+    Consolidates:
+    1. Proactive TPM Pacing: Rolling 60s token tracker to prevent 429 on Groq (8,000 TPM limit).
+    2. HITL Application Budget: Caps batches at 10 jobs max; flags expansion permission if query > 10.
+    3. Dynamic Step Ceiling: Derives max recursion limit as max(8, int(target_jobs * 2.5)).
+    4. Deduplication Filter: Caches tool executions by (tool_name, sorted_args) to intercept repeats.
+    5. Native LangGraph Interrupts: Freezes graph execution using `interrupt()` for human approval.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        target_jobs: int = 1,
+        tpm_limit: int = 8000,
+        tpm_safety_buffer: int = 1000,
+        max_batch_size: int = 10,
+        enable_hitl_interrupt: bool = True,
+        require_save_approval: bool = False,
+    ) -> None:
+        self.tpm_limit = tpm_limit
+        self.tpm_safety_buffer = tpm_safety_buffer
+        self.max_batch_size = max_batch_size
+        self.enable_hitl_interrupt = enable_hitl_interrupt
+        self.require_save_approval = require_save_approval
+
+        self.requested_jobs = target_jobs
+        self.capped_jobs = min(target_jobs, self.max_batch_size)
+        self.requires_hitl_expansion = target_jobs > self.max_batch_size
+        self.max_steps = max(8, int(self.capped_jobs * 2.5))
+        self.processed_jobs_count = 0
+
         self.cache: Dict[str, Any] = {}
         self.call_history: List[Dict[str, Any]] = []
+        self.token_window: List[tuple[float, int]] = []
+        self.dedup_hits = 0
+        self.tpm_cooldowns = 0
+
+    def configure_query(self, target_jobs: int) -> None:
+        """Update target jobs scope and dynamic step budget for the active query."""
+        self.requested_jobs = target_jobs
+        self.capped_jobs = min(target_jobs, self.max_batch_size)
+        self.requires_hitl_expansion = target_jobs > self.max_batch_size
+        self.max_steps = max(8, int(self.capped_jobs * 2.5))
+        self.processed_jobs_count = 0
 
     def reset(self) -> None:
-        """Clear cache and call history before each agent execution."""
+        """Clear cache, call history, and per-run guardrail counters before execution."""
         self.cache.clear()
         self.call_history.clear()
+        self.processed_jobs_count = 0
+        self.dedup_hits = 0
+        self.tpm_cooldowns = 0
 
     def get_key(self, tool_name: str, args: Dict[str, Any]) -> str:
+        """Canonical key for tool call deduplication."""
         return f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)}"
 
+    def record_tokens(self, token_count: int) -> None:
+        """Record token consumption in sliding 60s window."""
+        self.token_window.append((time.time(), token_count))
+
+    async def pace_tokens(self, estimated_tokens: int = 800) -> None:
+        """Silently pause if approaching Groq 8,000 TPM limit."""
+        now = time.time()
+        # Clean up entries older than 60 seconds
+        self.token_window = [(t, count) for (t, count) in self.token_window if now - t < 60.0]
+        current_usage = sum(count for _, count in self.token_window)
+
+        if current_usage + estimated_tokens > (self.tpm_limit - self.tpm_safety_buffer):
+            if self.token_window:
+                oldest_timestamp = self.token_window[0][0]
+                sleep_needed = max(1.0, 60.0 - (now - oldest_timestamp) + 1.0)
+            else:
+                sleep_needed = 12.0
+            sleep_time = min(sleep_needed, 15.0)
+            self.tpm_cooldowns += 1
+            logger.info(
+                "RunGuard: TPM window near capacity (%d/%d TPM). Silent cooldown for %.1fs...",
+                current_usage,
+                self.tpm_limit,
+                sleep_time,
+            )
+            record_guardrail_event(
+                "runguard.tpm_pacing",
+                input_data={
+                    "rolling_tokens": current_usage,
+                    "estimated_next": estimated_tokens,
+                    "tpm_limit": self.tpm_limit,
+                },
+                output_data={"cooldown_seconds": round(sleep_time, 2)},
+                level="WARNING",
+                status_message=f"TPM cooldown triggered for {sleep_time:.1f}s",
+            )
+            await asyncio.sleep(sleep_time)
+
+    def check_and_cache(self, tool_name: str, args: Dict[str, Any]) -> tuple[bool, Optional[Any]]:
+        """Check if identical tool call was already executed."""
+        key = self.get_key(tool_name, args)
+        if key in self.cache:
+            return True, self.cache[key]
+        return False, None
+
+    def store_result(self, tool_name: str, args: Dict[str, Any], result: Any) -> None:
+        """Store tool call result in cache and history."""
+        key = self.get_key(tool_name, args)
+        self.cache[key] = result
+        self.call_history.append({"tool": tool_name, "args": args, "cached": False})
+
+    def _handle_hitl_interrupts(self, tool_name: str, kwargs: Dict[str, Any]) -> Optional[str]:
+        """Evaluate and trigger native LangGraph HITL interrupts when policy requires approval."""
+        if tool_name == "save_job_to_csv" and self.require_save_approval:
+            payload = {
+                "action": "save_job_to_csv",
+                "args": kwargs,
+                "prompt": (
+                    f"Approval requested to save job '{kwargs.get('title', 'Unknown')}' "
+                    f"at '{kwargs.get('company', 'Unknown')}'."
+                ),
+            }
+            record_guardrail_event(
+                "runguard.hitl_interrupt",
+                input_data={"tool": tool_name, "action": "save_job_to_csv"},
+                output_data=payload,
+                status_message="Paused execution awaiting CSV save approval",
+            )
+            user_decision = interrupt(payload)
+            approved = not (isinstance(user_decision, dict) and user_decision.get("approved") is False)
+            record_guardrail_event(
+                "runguard.hitl_decision",
+                input_data={"action": "save_job_to_csv", "decision": user_decision},
+                output_data={"approved": approved},
+            )
+            if not approved:
+                logger.info("RunGuard: User rejected saving job '%s'", kwargs.get("title"))
+                return "Save aborted by user via HITL."
+
+        if (
+            self.enable_hitl_interrupt
+            and self.requires_hitl_expansion
+            and tool_name in ("jobs_search", "firecrawl_search")
+            and self.processed_jobs_count >= self.max_batch_size
+        ):
+            payload = {
+                "action": "expand_search",
+                "requested_jobs": self.requested_jobs,
+                "capped_jobs": self.capped_jobs,
+                "prompt": (
+                    f"Initial batch of {self.capped_jobs} jobs reached. "
+                    f"Do you approve expanding search to remaining {self.requested_jobs - self.capped_jobs} jobs?"
+                ),
+            }
+            record_guardrail_event(
+                "runguard.hitl_interrupt",
+                input_data={"tool": tool_name, "action": "expand_search"},
+                output_data=payload,
+                status_message="Paused execution awaiting batch expansion approval",
+            )
+            decision = interrupt(payload)
+            approved = not (isinstance(decision, dict) and decision.get("approved") is False)
+            record_guardrail_event(
+                "runguard.hitl_decision",
+                input_data={"action": "expand_search", "decision": decision},
+                output_data={"approved": approved},
+            )
+            if not approved:
+                return "Search expansion cancelled by user."
+            self.requires_hitl_expansion = False
+
+        return None
+
     def wrap_tool(self, tool: BaseTool) -> BaseTool:
+        """Wrap a tool with deduplication caching, token pacing, and native LangGraph HITL interrupts."""
         orig_func = tool.func
         orig_coroutine = tool.coroutine
 
-        async def _cached_coroutine(**kwargs: Any) -> Any:
-            key = self.get_key(tool.name, kwargs)
-            if key in self.cache:
-                print(f"  [DUPLICATE BLOCKED] Reusing cached result for {tool.name}")
-                return self.cache[key]
+        async def _guarded_coroutine(**kwargs: Any) -> Any:
+            abort_msg = self._handle_hitl_interrupts(tool.name, kwargs)
+            if abort_msg is not None:
+                return abort_msg
+
+            is_dup, cached = self.check_and_cache(tool.name, kwargs)
+            if is_dup:
+                self.dedup_hits += 1
+                logger.info("RunGuard: Duplicate blocked for '%s' - returning cached result.", tool.name)
+                record_guardrail_event(
+                    "runguard.deduplication_hit",
+                    input_data={"tool": tool.name, "args": kwargs},
+                    output_data={"cached": True, "dedup_hits": self.dedup_hits},
+                    status_message=f"Blocked duplicate call to {tool.name}",
+                )
+                return cached
+
+            # Proactive token pacing before executing potentially heavy tool
+            await self.pace_tokens(estimated_tokens=500)
+
             if orig_coroutine:
                 result = await orig_coroutine(**kwargs)
             elif orig_func:
                 result = orig_func(**kwargs)
             else:
                 result = await tool.ainvoke(kwargs)
-            self.cache[key] = result
-            self.call_history.append({"tool": tool.name, "args": kwargs, "cached": False})
+
+            self.store_result(tool.name, kwargs, result)
+            self.record_tokens(len(str(result)) // 4)
+            if tool.name in ("jobs_search", "firecrawl_search", "save_job_to_csv"):
+                self.processed_jobs_count += 1
             return result
 
-        def _cached_func(**kwargs: Any) -> Any:
-            key = self.get_key(tool.name, kwargs)
-            if key in self.cache:
-                print(f"  [DUPLICATE BLOCKED] Reusing cached result for {tool.name}")
-                return self.cache[key]
+        def _guarded_func(**kwargs: Any) -> Any:
+            abort_msg = self._handle_hitl_interrupts(tool.name, kwargs)
+            if abort_msg is not None:
+                return abort_msg
+
+            is_dup, cached = self.check_and_cache(tool.name, kwargs)
+            if is_dup:
+                self.dedup_hits += 1
+                logger.info("RunGuard: Duplicate blocked for '%s' - returning cached result.", tool.name)
+                record_guardrail_event(
+                    "runguard.deduplication_hit",
+                    input_data={"tool": tool.name, "args": kwargs},
+                    output_data={"cached": True, "dedup_hits": self.dedup_hits},
+                    status_message=f"Blocked duplicate call to {tool.name}",
+                )
+                return cached
+
             if orig_func:
                 result = orig_func(**kwargs)
             elif orig_coroutine:
                 result = asyncio.run(orig_coroutine(**kwargs))
             else:
                 result = tool.invoke(kwargs)
-            self.cache[key] = result
-            self.call_history.append({"tool": tool.name, "args": kwargs, "cached": False})
+
+            self.store_result(tool.name, kwargs, result)
+            self.record_tokens(len(str(result)) // 4)
+            if tool.name in ("jobs_search", "firecrawl_search", "save_job_to_csv"):
+                self.processed_jobs_count += 1
             return result
 
         return StructuredTool(
             name=tool.name,
             description=tool.description,
             args_schema=tool.args_schema,
-            func=_cached_func,
-            coroutine=_cached_coroutine,
+            func=_guarded_func,
+            coroutine=_guarded_coroutine,
         )
+
+    def get_hitl_status(self) -> Dict[str, Any]:
+        """Return Human-In-The-Loop status dictionary."""
+        return {
+            "requested_jobs": self.requested_jobs,
+            "capped_jobs": self.capped_jobs,
+            "requires_expansion": self.requires_hitl_expansion,
+            "max_steps": self.max_steps,
+            "message": (
+                f"HITL Application Cap: Processed initial batch of {self.capped_jobs} jobs. "
+                f"Permission required to expand to remaining {self.requested_jobs - self.capped_jobs} jobs."
+                if self.requires_hitl_expansion
+                else "Execution within normal application budget."
+            ),
+        }
+
+
+# Backwards compatibility alias
+DuplicateCallBlocker = RunGuard
 
 
 class JobSearchAgent:
-    """LangGraph agent equipped with cached Firecrawl MCP tools and optional Filesystem CSV tools."""
+    """LangGraph agent equipped with Firecrawl MCP, JobStore MCP, Checkpointer, and Native HITL."""
 
     def __init__(
         self,
@@ -202,13 +440,38 @@ class JobSearchAgent:
         system_prompt: Optional[str] = None,
         csv_path: Optional[Path | str] = None,
         include_csv_tools: bool = True,
-        max_iterations: int = 8,
+        max_iterations: Optional[int] = None,
+        target_jobs: int = 1,
+        tpm_limit: int = 8000,
+        checkpointer: Optional[Any] = None,
+        enable_hitl: bool = True,
+        require_save_approval: bool = False,
+        user_id: Optional[str] = None,
+        enable_langfuse: bool = True,
     ):
         self.model_name = model_name or os.getenv("GROQ_AGENT_MODEL", "openai/gpt-oss-20b")
         self.tools = tools
         self.include_csv_tools = include_csv_tools
-        self.max_iterations = min(max(max_iterations, 1), 10)  # Runtime cap: 8-10 iterations max
-        self.duplicate_blocker = DuplicateCallBlocker()
+        self.target_jobs = target_jobs
+        self.checkpointer = checkpointer if checkpointer is not None else MemorySaver()
+        self.enable_hitl = enable_hitl
+        self.require_save_approval = require_save_approval
+        self.user_id = user_id or os.getenv("JOBSEARCH_USER_ID", "candidate-local")
+        self.enable_langfuse = enable_langfuse
+        self._langfuse_handler = None
+
+        self.runguard = RunGuard(
+            target_jobs=target_jobs,
+            tpm_limit=tpm_limit,
+            enable_hitl_interrupt=enable_hitl,
+            require_save_approval=require_save_approval,
+        )
+        self.duplicate_blocker = self.runguard  # Backwards compatibility
+
+        # Allow explicit override of max_iterations if provided, otherwise derived by RunGuard
+        self.explicit_max_iterations = max_iterations
+        self.max_iterations = max_iterations or self.runguard.max_steps
+
         if system_prompt:
             self.system_prompt = system_prompt
         elif include_csv_tools:
@@ -219,54 +482,118 @@ class JobSearchAgent:
         self._graph = None
 
     async def initialize(self) -> None:
-        """Connect to MCP servers and compile the LangGraph ReAct agent with duplicate blocker."""
+        """Connect to MCP servers and compile the LangGraph ReAct agent with RunGuard and checkpointer."""
         if self.tools is None:
             raw_tools = await load_mcp_agent_tools(
                 csv_path=self.csv_path,
                 include_csv_tools=self.include_csv_tools,
             )
-            self.tools = [self.duplicate_blocker.wrap_tool(t) for t in raw_tools]
+            self.tools = [self.runguard.wrap_tool(t) for t in raw_tools]
         else:
-            self.tools = [self.duplicate_blocker.wrap_tool(t) for t in self.tools]
+            self.tools = [self.runguard.wrap_tool(t) for t in self.tools]
 
         llm = ChatGroq(
             model=self.model_name,
             temperature=0.0,
             groq_api_key=os.getenv("GROQ_API_KEY"),
+            max_retries=3,
         )
 
         self._graph = create_react_agent(
             model=llm,
             tools=self.tools,
             prompt=self.system_prompt,
+            checkpointer=self.checkpointer,
         )
 
-    async def arun(self, question: str, max_steps: Optional[int] = None) -> Dict[str, Any]:
-        """Run the agent asynchronously with iteration cap, duplicate blocker, and recursion budget."""
-        if self._graph is None:
-            await self.initialize()
+    def _get_langfuse_handler(self) -> Optional[Any]:
+        """Lazily create and reuse a Langfuse CallbackHandler so HITL resumes stitch to the same trace."""
+        if not self.enable_langfuse:
+            return None
+        if self._langfuse_handler is None:
+            self._langfuse_handler = create_langfuse_handler()
+        return self._langfuse_handler
 
-        # Reset duplicate blocker cache for this fresh execution run
-        self.duplicate_blocker.reset()
+    def _build_run_config(
+        self,
+        *,
+        active_thread_id: str,
+        steps_budget: Optional[int] = None,
+        trace_name: str = "job-search-agent",
+        tags: Optional[List[str]] = None,
+    ) -> tuple[Dict[str, Any], Optional[Any]]:
+        """Construct LangGraph runnable config with deep Langfuse metadata and callbacks."""
+        config: Dict[str, Any] = {
+            "configurable": {"thread_id": active_thread_id},
+        }
+        if steps_budget is not None:
+            config["recursion_limit"] = steps_budget * 2
 
-        steps_budget = min(max_steps or self.max_iterations, 10)
-        inputs = {"messages": [HumanMessage(content=question)]}
-        config = {"recursion_limit": steps_budget * 2}
+        handler = self._get_langfuse_handler()
+        if handler is not None:
+            config["callbacks"] = [handler]
+            config["metadata"] = build_langfuse_metadata(
+                thread_id=active_thread_id,
+                user_id=self.user_id,
+                trace_name=trace_name,
+                tags=tags,
+                extra_metadata={
+                    "model_name": self.model_name,
+                    "include_csv_tools": self.include_csv_tools,
+                    "requested_jobs": self.runguard.requested_jobs,
+                    "capped_jobs": self.runguard.capped_jobs,
+                    "max_steps": steps_budget or self.runguard.max_steps,
+                    "hitl_enabled": self.enable_hitl,
+                },
+            )
+        return config, handler
 
-        try:
-            result = await self._graph.ainvoke(inputs, config=config)
-        except Exception as exc:
-            # Handle recursion budget exhaustion gracefully
-            if "recursion" in str(exc).lower():
-                return {
-                    "answer": "Budget exceeded: maximum agent iterations reached.",
-                    "tool_calls": [],
-                    "message_count": steps_budget * 2,
-                    "budget_exceeded": True,
-                }
-            raise exc
+    def _finalize_observability(
+        self,
+        *,
+        handler: Optional[Any],
+        active_thread_id: str,
+        tool_calls_count: int,
+        interrupted: bool,
+        budget_exceeded: bool,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Attach runtime RunGuard scores to the Langfuse trace and flush spans."""
+        trace_id = getattr(handler, "last_trace_id", None) if handler is not None else None
+        if trace_id:
+            record_run_scores(
+                trace_id=trace_id,
+                session_id=active_thread_id,
+                tool_calls_count=tool_calls_count,
+                dedup_hits=self.runguard.dedup_hits,
+                tpm_cooldowns=self.runguard.tpm_cooldowns,
+                interrupted=interrupted,
+                budget_exceeded=budget_exceeded,
+                requested_jobs=self.runguard.requested_jobs,
+                capped_jobs=self.runguard.capped_jobs,
+            )
+        if handler is not None:
+            flush_langfuse()
+        trace_url = resolve_trace_url(trace_id) if trace_id else None
+        return trace_id, trace_url
 
-        messages = result.get("messages", [])
+    def _parse_agent_result(
+        self,
+        result: Dict[str, Any],
+        active_thread_id: str,
+        steps_budget: int,
+        handler: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Extract answer, tool calls, LangGraph native interrupt status, and Langfuse trace metadata."""
+        interrupt_info = None
+        is_interrupted = False
+
+        if isinstance(result, dict) and "__interrupt__" in result:
+            interrupts = result["__interrupt__"]
+            if interrupts:
+                is_interrupted = True
+                interrupt_info = interrupts[0].value
+
+        messages = result.get("messages", []) if isinstance(result, dict) else []
         tool_calls: List[Dict[str, Any]] = []
 
         for msg in messages:
@@ -284,26 +611,178 @@ class JobSearchAgent:
                 final_answer = str(msg.content)
                 break
 
+        hitl_status = self.runguard.get_hitl_status()
+
+        if is_interrupted and interrupt_info:
+            prompt_msg = interrupt_info.get("prompt", "Human confirmation requested.")
+            final_answer += f"\n\n⏸️ **[LangGraph HITL Paused]**: {prompt_msg}"
+        elif self.runguard.requires_hitl_expansion:
+            final_answer += (
+                f"\n\n> ⚠️ **[HITL Application Guardrail]**: "
+                f"Initial batch capped at {self.runguard.capped_jobs} jobs "
+                f"(requested: {self.runguard.requested_jobs}). "
+                f"Permission required to expand search to remaining {self.runguard.requested_jobs - self.runguard.capped_jobs} jobs."
+            )
+
+        trace_id, trace_url = self._finalize_observability(
+            handler=handler,
+            active_thread_id=active_thread_id,
+            tool_calls_count=len(tool_calls),
+            interrupted=is_interrupted,
+            budget_exceeded=False,
+        )
+
         return {
             "answer": final_answer,
             "tool_calls": tool_calls,
             "message_count": len(messages),
+            "thread_id": active_thread_id,
+            "trace_id": trace_id,
+            "trace_url": trace_url,
+            "interrupted": is_interrupted,
+            "interrupt_data": interrupt_info,
+            "hitl": hitl_status,
+            "guardrail": {
+                "target_jobs": self.runguard.capped_jobs,
+                "requested_jobs": self.runguard.requested_jobs,
+                "max_steps": steps_budget,
+                "hitl_expansion_required": self.runguard.requires_hitl_expansion,
+                "dedup_hits": self.runguard.dedup_hits,
+                "tpm_cooldowns": self.runguard.tpm_cooldowns,
+            },
         }
 
-    def run(self, question: str, max_steps: Optional[int] = None) -> Dict[str, Any]:
-        """Synchronous wrapper for run_agent with max_steps cap."""
-        return asyncio.run(self.arun(question, max_steps=max_steps))
+    async def arun(
+        self,
+        question: str,
+        max_steps: Optional[int] = None,
+        target_jobs: Optional[int] = None,
+        thread_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run the agent asynchronously with LangGraph MemorySaver checkpointing, HITL, and Langfuse."""
+        if self._graph is None:
+            await self.initialize()
+
+        # Configure RunGuard for current query scope
+        req_jobs = target_jobs or extract_requested_jobs_count(question)
+        self.runguard.configure_query(target_jobs=req_jobs)
+        self.runguard.reset()
+
+        active_thread_id = thread_id or f"run-{uuid.uuid4().hex[:8]}"
+        steps_budget = max_steps or self.explicit_max_iterations or self.runguard.max_steps
+        inputs = {"messages": [HumanMessage(content=question)]}
+        config, handler = self._build_run_config(
+            active_thread_id=active_thread_id,
+            steps_budget=steps_budget,
+            trace_name="job-search-agent",
+            tags=["run", "csv" if self.include_csv_tools else "search-only"],
+        )
+
+        try:
+            result = await self._graph.ainvoke(inputs, config=config)
+        except Exception as exc:
+            # Handle recursion budget exhaustion gracefully
+            if "recursion" in str(exc).lower():
+                trace_id, trace_url = self._finalize_observability(
+                    handler=handler,
+                    active_thread_id=active_thread_id,
+                    tool_calls_count=len(self.runguard.call_history),
+                    interrupted=False,
+                    budget_exceeded=True,
+                )
+                return {
+                    "answer": "Budget exceeded: maximum agent iterations reached.",
+                    "tool_calls": [],
+                    "message_count": steps_budget * 2,
+                    "budget_exceeded": True,
+                    "thread_id": active_thread_id,
+                    "trace_id": trace_id,
+                    "trace_url": trace_url,
+                    "interrupted": False,
+                    "hitl": self.runguard.get_hitl_status(),
+                }
+            if handler is not None:
+                flush_langfuse()
+            raise exc
+
+        return self._parse_agent_result(
+            result,
+            active_thread_id=active_thread_id,
+            steps_budget=steps_budget,
+            handler=handler,
+        )
+
+    async def aresume(
+        self,
+        thread_id: str,
+        decision: Any = None,
+    ) -> Dict[str, Any]:
+        """Resume an interrupted LangGraph run using Command(resume=decision) with Langfuse correlation."""
+        if self._graph is None:
+            await self.initialize()
+
+        config, handler = self._build_run_config(
+            active_thread_id=thread_id,
+            steps_budget=None,
+            trace_name="job-search-agent:resume",
+            tags=["hitl-resume"],
+        )
+        resume_val = decision if decision is not None else {"approved": True}
+        command = Command(resume=resume_val)
+        result = await self._graph.ainvoke(command, config=config)
+        return self._parse_agent_result(
+            result,
+            active_thread_id=thread_id,
+            steps_budget=self.runguard.max_steps,
+            handler=handler,
+        )
+
+    def run(
+        self,
+        question: str,
+        max_steps: Optional[int] = None,
+        target_jobs: Optional[int] = None,
+        thread_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronous wrapper for arun."""
+        return asyncio.run(
+            self.arun(
+                question,
+                max_steps=max_steps,
+                target_jobs=target_jobs,
+                thread_id=thread_id,
+            )
+        )
+
+    def resume(self, thread_id: str, decision: Any = None) -> Dict[str, Any]:
+        """Synchronous wrapper for aresume."""
+        return asyncio.run(self.aresume(thread_id, decision=decision))
 
 
 async def run_agent_async(
-    question: str, csv_path: Optional[Path | str] = None
+    question: str,
+    csv_path: Optional[Path | str] = None,
+    target_jobs: Optional[int] = None,
+    thread_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Helper entrypoint returning answer and tool calls."""
-    agent = JobSearchAgent(csv_path=csv_path)
+    agent = JobSearchAgent(csv_path=csv_path, target_jobs=target_jobs or 1)
     await agent.initialize()
-    return await agent.arun(question)
+    return await agent.arun(question, target_jobs=target_jobs, thread_id=thread_id)
 
 
-def run_agent(question: str, csv_path: Optional[Path | str] = None) -> Dict[str, Any]:
+def run_agent(
+    question: str,
+    csv_path: Optional[Path | str] = None,
+    target_jobs: Optional[int] = None,
+    thread_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Synchronous entrypoint exposed for evals as specified in Spec Section 5.2."""
-    return asyncio.run(run_agent_async(question, csv_path=csv_path))
+    return asyncio.run(
+        run_agent_async(
+            question,
+            csv_path=csv_path,
+            target_jobs=target_jobs,
+            thread_id=thread_id,
+        )
+    )

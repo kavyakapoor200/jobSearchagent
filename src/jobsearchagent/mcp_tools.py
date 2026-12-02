@@ -11,6 +11,7 @@ import ast
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,10 @@ from dotenv import load_dotenv
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from pydantic import BaseModel, Field
+
+from jobsearchagent.observability import create_langfuse_handler, observe_span
+
+logger = logging.getLogger("jobsearchagent.mcp_tools")
 
 ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
@@ -49,6 +54,55 @@ class JobsSearchInput(BaseModel):
 class FirecrawlSearchInput(BaseModel):
     """Input for web search."""
     query: str = Field(description="Web search query for job postings or company careers pages.")
+
+
+class ParsedJobDetails(BaseModel):
+    """Structured job specifications extracted from raw job description markdown."""
+    title: str = Field(description="Exact Job Title")
+    company: Optional[str] = Field(default=None, description="Company Name")
+    location: Optional[str] = Field(default=None, description="Job Location or 'Remote'")
+    experience_years: Optional[float] = Field(default=None, description="Minimum years of experience required (e.g. 1.0, 2.5, 3.0, 0 for entry level)")
+    experience_level: Optional[str] = Field(default=None, description="Junior/Entry, Mid-level, Senior, or Lead")
+    required_skills: List[str] = Field(default_factory=list, description="List of explicitly required technical skills and tools")
+    summary: str = Field(default="", description="1-2 sentence core responsibilities summary")
+
+
+def extract_job_details_llm(cleaned_markdown: str) -> Optional[ParsedJobDetails]:
+    """Stage 2: Fast LLM Structured Extractor using lightweight Groq model."""
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return None
+
+    snippet = cleaned_markdown[:5500]
+    with observe_span(
+        "stage2-jd-extractor",
+        as_type="span",
+        input_data={"chars": len(snippet)},
+        metadata={"extractor_model": "openai/gpt-oss-20b"},
+    ) as span:
+        try:
+            from langchain_groq import ChatGroq
+
+            llm = ChatGroq(
+                model="openai/gpt-oss-20b",
+                temperature=0.0,
+                groq_api_key=api_key,
+            )
+            extractor = llm.with_structured_output(ParsedJobDetails)
+            handler = create_langfuse_handler()
+            invoke_config = {"callbacks": [handler]} if handler is not None else None
+            parsed = extractor.invoke(
+                f"Extract structured job specifications from this job posting:\n\n{snippet}",
+                config=invoke_config,
+            )
+            if span is not None and parsed is not None:
+                span.update(output=parsed.model_dump())
+            return parsed
+        except Exception as exc:
+            logger.warning("Stage 2 extraction bypassed: %s", exc)
+            if span is not None:
+                span.update(level="WARNING", status_message=str(exc))
+            return None
 
 
 TOOL_SCHEMAS: Dict[str, tuple[type[BaseModel], str]] = {
@@ -109,11 +163,37 @@ def normalize_tool_output(tool_name: str, raw_str: str) -> str:
     except Exception:
         pass
 
-    # Clean markdown to keep it compact and readable
+    # Stage 1: Regex Border Sanitation (The Broom)
     text = re.sub(r"!\[.*?\]\(.*?\)", "", text)
     text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
+    # Strip footer boilerplate (similar jobs, privacy policy, copyright)
+    text = re.split(r"(?i)\n(?:##?\s*(?:similar jobs|about the company|privacy policy|why join))", text)[0]
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    return text[:3200]
+    clean_text = text[:5500]
+
+    if tool_name == "firecrawl_scrape":
+        # Stage 2: Fast LLM Structured Extractor (The Brain)
+        parsed = extract_job_details_llm(clean_text)
+        if parsed and parsed.title:
+            skills_str = ", ".join(parsed.required_skills) if parsed.required_skills else "None explicitly listed"
+            exp_str = f"{parsed.experience_years} years" if parsed.experience_years is not None else "Not explicitly stated"
+            if parsed.experience_level:
+                exp_str += f" ({parsed.experience_level})"
+
+            spec_lines = [
+                f"# **Job Specification: {parsed.title}**",
+                f"- **Company:** {parsed.company or 'Not specified'}",
+                f"- **Location:** {parsed.location or 'Not specified'}",
+                f"- **Experience Required:** {exp_str}",
+                f"- **Required Technical Skills:** {skills_str}",
+                f"- **Role Summary:** {parsed.summary}",
+                "\n---",
+                "## Job Description & Requirements:",
+                clean_text[:2500],
+            ]
+            return "\n".join(spec_lines)
+
+    return clean_text
 
 
 def wrap_cached_tool(tool: BaseTool, fixtures_dir: Path = DEFAULT_FIXTURES_DIR) -> BaseTool:

@@ -1,6 +1,12 @@
 """Job-Search Agent Package."""
 
-from jobsearchagent.agent import JobSearchAgent, run_agent, run_agent_async
+from jobsearchagent.agent import (
+    DuplicateCallBlocker,
+    JobSearchAgent,
+    RunGuard,
+    run_agent,
+    run_agent_async,
+)
 from jobsearchagent.csv_tools import (
     CSVJobStore,
     get_active_csv_store,
@@ -10,6 +16,12 @@ from jobsearchagent.csv_tools import (
     set_active_csv_path,
 )
 from jobsearchagent.mcp_tools import load_firecrawl_mcp_tools, wrap_cached_tool
+from jobsearchagent.observability import (
+    create_langfuse_handler,
+    flush_langfuse,
+    get_langfuse_client,
+    is_langfuse_configured,
+)
 from jobsearchagent.profile_builder import (
     UserProfile,
     build_profile,
@@ -23,6 +35,8 @@ __all__ = [
     "extract_text_from_file",
     "verify_skills_in_resume",
     "JobSearchAgent",
+    "RunGuard",
+    "DuplicateCallBlocker",
     "run_agent",
     "run_agent_async",
     "load_firecrawl_mcp_tools",
@@ -33,4 +47,8 @@ __all__ = [
     "set_active_csv_path",
     "get_active_csv_store",
     "CSVJobStore",
+    "is_langfuse_configured",
+    "get_langfuse_client",
+    "create_langfuse_handler",
+    "flush_langfuse",
 ]
