@@ -11,6 +11,7 @@ import ast
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,10 @@ from dotenv import load_dotenv
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from pydantic import BaseModel, Field
+
+from jobsearchagent.observability import create_langfuse_handler, observe_span
+
+logger = logging.getLogger("jobsearchagent.mcp_tools")
 
 ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
@@ -49,6 +54,55 @@ class JobsSearchInput(BaseModel):
 class FirecrawlSearchInput(BaseModel):
     """Input for web search."""
     query: str = Field(description="Web search query for job postings or company careers pages.")
+
+
+class ParsedJobDetails(BaseModel):
+    """Structured job specifications extracted from raw job description markdown."""
+    title: str = Field(description="Exact Job Title")
+    company: Optional[str] = Field(default=None, description="Company Name")
+    location: Optional[str] = Field(default=None, description="Job Location or 'Remote'")
+    experience_years: Optional[float] = Field(default=None, description="Minimum years of experience required (e.g. 1.0, 2.5, 3.0, 0 for entry level)")
+    experience_level: Optional[str] = Field(default=None, description="Junior/Entry, Mid-level, Senior, or Lead")
+    required_skills: List[str] = Field(default_factory=list, description="List of explicitly required technical skills and tools")
+    summary: str = Field(default="", description="1-2 sentence core responsibilities summary")
+
+
+def extract_job_details_llm(cleaned_markdown: str) -> Optional[ParsedJobDetails]:
+    """Stage 2: Fast LLM Structured Extractor using lightweight Groq model."""
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return None
+
+    snippet = cleaned_markdown[:5500]
+    with observe_span(
+        "stage2-jd-extractor",
+        as_type="span",
+        input_data={"chars": len(snippet)},
+        metadata={"extractor_model": "openai/gpt-oss-20b"},
+    ) as span:
+        try:
+            from langchain_groq import ChatGroq
+
+            llm = ChatGroq(
+                model="openai/gpt-oss-20b",
+                temperature=0.0,
+                groq_api_key=api_key,
+            )
+            extractor = llm.with_structured_output(ParsedJobDetails)
+            handler = create_langfuse_handler()
+            invoke_config = {"callbacks": [handler]} if handler is not None else None
+            parsed = extractor.invoke(
+                f"Extract structured job specifications from this job posting:\n\n{snippet}",
+                config=invoke_config,
+            )
+            if span is not None and parsed is not None:
+                span.update(output=parsed.model_dump())
+            return parsed
+        except Exception as exc:
+            logger.warning("Stage 2 extraction bypassed: %s", exc)
+            if span is not None:
+                span.update(level="WARNING", status_message=str(exc))
+            return None
 
 
 TOOL_SCHEMAS: Dict[str, tuple[type[BaseModel], str]] = {
@@ -109,11 +163,37 @@ def normalize_tool_output(tool_name: str, raw_str: str) -> str:
     except Exception:
         pass
 
-    # Clean markdown to keep it compact and readable
+    # Stage 1: Regex Border Sanitation (The Broom)
     text = re.sub(r"!\[.*?\]\(.*?\)", "", text)
     text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
+    # Strip footer boilerplate (similar jobs, privacy policy, copyright)
+    text = re.split(r"(?i)\n(?:##?\s*(?:similar jobs|about the company|privacy policy|why join))", text)[0]
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    return text[:3200]
+    clean_text = text[:5500]
+
+    if tool_name == "firecrawl_scrape":
+        # Stage 2: Fast LLM Structured Extractor (The Brain)
+        parsed = extract_job_details_llm(clean_text)
+        if parsed and parsed.title:
+            skills_str = ", ".join(parsed.required_skills) if parsed.required_skills else "None explicitly listed"
+            exp_str = f"{parsed.experience_years} years" if parsed.experience_years is not None else "Not explicitly stated"
+            if parsed.experience_level:
+                exp_str += f" ({parsed.experience_level})"
+
+            spec_lines = [
+                f"# **Job Specification: {parsed.title}**",
+                f"- **Company:** {parsed.company or 'Not specified'}",
+                f"- **Location:** {parsed.location or 'Not specified'}",
+                f"- **Experience Required:** {exp_str}",
+                f"- **Required Technical Skills:** {skills_str}",
+                f"- **Role Summary:** {parsed.summary}",
+                "\n---",
+                "## Job Description & Requirements:",
+                clean_text[:2500],
+            ]
+            return "\n".join(spec_lines)
+
+    return clean_text
 
 
 def wrap_cached_tool(tool: BaseTool, fixtures_dir: Path = DEFAULT_FIXTURES_DIR) -> BaseTool:
@@ -168,40 +248,88 @@ def wrap_cached_tool(tool: BaseTool, fixtures_dir: Path = DEFAULT_FIXTURES_DIR) 
     )
 
 
+DEFAULT_FIRECRAWL_MCP_URL = "https://mcp.firecrawl.dev/v2/mcp"
+
+
+def _build_offline_firecrawl_stubs() -> List[BaseTool]:
+    """Fallback tools when neither FIRECRAWL_API_KEY nor npx is available (fixture cache replay only)."""
+    stubs: List[BaseTool] = []
+    for name, (schema, desc) in TOOL_SCHEMAS.items():
+        async def _offline_coro(_tool_name: str = name, **kwargs: Any) -> str:
+            raise RuntimeError(
+                f"Live tool '{_tool_name}' unavailable without FIRECRAWL_API_KEY or matching fixture cache."
+            )
+
+        def _offline_func(_tool_name: str = name, **kwargs: Any) -> str:
+            raise RuntimeError(
+                f"Live tool '{_tool_name}' unavailable without FIRECRAWL_API_KEY or matching fixture cache."
+            )
+
+        stubs.append(
+            StructuredTool(
+                name=name,
+                description=desc,
+                args_schema=schema,
+                func=_offline_func,
+                coroutine=_offline_coro,
+            )
+        )
+    return stubs
+
+
 async def load_mcp_agent_tools(
     csv_path: Optional[Path | str] = None,
     include_csv_tools: bool = True,
     fixtures_dir: Path = DEFAULT_FIXTURES_DIR,
     target_firecrawl_tools: Optional[set[str]] = None,
+    firecrawl_transport: Optional[str] = None,
 ) -> List[BaseTool]:
-    """Connect to Firecrawl MCP and JobStore FastMCP servers via MultiServerMCPClient."""
-    npx_path = shutil.which("npx") or "npx"
-    api_key = os.getenv("FIRECRAWL_API_KEY", "")
+    """Connect to Firecrawl MCP (Streamable HTTP by default) and JobStore FastMCP (stdio)."""
+    api_key = os.getenv("FIRECRAWL_API_KEY", "").strip()
+    requested_transport = (
+        firecrawl_transport
+        or os.getenv("FIRECRAWL_MCP_TRANSPORT", "streamable_http")
+    ).strip().lower()
+    firecrawl_url = os.getenv("FIRECRAWL_MCP_URL", DEFAULT_FIRECRAWL_MCP_URL).strip()
 
     needed_env_keys = {
         "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
         "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "HOME", "USERPROFILE", "NODE_PATH"
     }
-    mcp_env = {k: v for k, v in os.environ.items() if k.upper() in needed_env_keys}
-    if api_key:
-        mcp_env["FIRECRAWL_API_KEY"] = api_key
 
-    print(f"  [MCP CLIENT] Spawning subprocess: {npx_path} -y firecrawl-mcp (stdio)")
+    connections: Dict[str, Any] = {}
+    offline_stubs: List[BaseTool] = []
 
-    connections: Dict[str, Any] = {
-        "firecrawl": {
-            "transport": "stdio",
-            "command": npx_path,
-            "args": ["-y", "firecrawl-mcp"],
-            "env": mcp_env,
+    use_http = requested_transport in ("http", "streamable_http", "streamable-http")
+    if use_http and api_key and not api_key.startswith("fc-your_"):
+        logger.info("Connecting to Firecrawl MCP via Streamable HTTP (%s)", firecrawl_url)
+        connections["firecrawl"] = {
+            "transport": "streamable_http",
+            "url": firecrawl_url,
+            "headers": {"Authorization": f"Bearer {api_key}"},
         }
-    }
+    else:
+        npx_path = shutil.which("npx")
+        if npx_path:
+            mcp_env = {k: v for k, v in os.environ.items() if k.upper() in needed_env_keys}
+            if api_key:
+                mcp_env["FIRECRAWL_API_KEY"] = api_key
+            logger.info("Connecting to Firecrawl MCP via stdio fallback (%s -y firecrawl-mcp)", npx_path)
+            connections["firecrawl"] = {
+                "transport": "stdio",
+                "command": npx_path,
+                "args": ["-y", "firecrawl-mcp"],
+                "env": mcp_env,
+            }
+        else:
+            logger.warning("FIRECRAWL_API_KEY missing and npx unavailable; using fixture-only stubs.")
+            offline_stubs = _build_offline_firecrawl_stubs()
 
     if include_csv_tools:
         jobstore_env = {k: v for k, v in os.environ.items() if k.upper() in needed_env_keys}
         if csv_path:
             jobstore_env["JOB_CSV_PATH"] = str(csv_path)
-        print(f"  [MCP CLIENT] Spawning subprocess: {sys.executable} -m jobsearchagent.mcp_jobstore_server (stdio)")
+        logger.info("Spawning JobStore FastMCP subprocess: %s -m jobsearchagent.mcp_jobstore_server (stdio)", sys.executable)
         connections["jobstore"] = {
             "transport": "stdio",
             "command": sys.executable,
@@ -209,8 +337,10 @@ async def load_mcp_agent_tools(
             "env": jobstore_env,
         }
 
-    client = MultiServerMCPClient(connections=connections)
-    raw_tools = await client.get_tools()
+    raw_tools: List[BaseTool] = list(offline_stubs)
+    if connections:
+        client = MultiServerMCPClient(connections=connections)
+        raw_tools.extend(await client.get_tools())
 
     if target_firecrawl_tools is None:
         target_firecrawl_tools = {"firecrawl_search", "firecrawl_scrape", "jobs_search"}

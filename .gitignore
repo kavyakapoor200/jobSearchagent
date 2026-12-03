@@ -13,9 +13,17 @@ wheels/
 .env
 *.env
 
-# Personal data
+# Personal data & local runtime state
 resume*
 *.pdf
 profile.json
 jobs.csv
 outputs/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+
+# Frontend build artifacts & dependencies
+frontend/node_modules/
+frontend/dist/

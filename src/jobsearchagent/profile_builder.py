@@ -64,10 +64,17 @@ def extract_text_from_file(file_path: str | Path) -> str:
     suffix = path.suffix.lower()
 
     if suffix == ".pdf":
-        import pymupdf4llm
+        try:
+            import pymupdf4llm
 
-        markdown_text = pymupdf4llm.to_markdown(str(path))
-        return markdown_text.strip()
+            markdown_text = pymupdf4llm.to_markdown(str(path))
+            return markdown_text.strip()
+        except ImportError:
+            import pymupdf
+
+            with pymupdf.open(str(path)) as doc:
+                pages_text = [page.get_text("text") for page in doc]
+            return "\n\n".join(pages_text).strip()
 
     elif suffix in (".tex", ".latex"):
         raw_text = path.read_text(encoding="utf-8", errors="replace")
