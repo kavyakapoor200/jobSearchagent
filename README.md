@@ -1,13 +1,14 @@
-# 🤖 Autonomous AI Job-Search Agent with LangGraph, MCP, DeepEval & Langfuse
+# 🤖 Autonomous AI Job-Search Agent (LangGraph, Dual MCP, FastAPI, React, Langfuse & AWS CI/CD)
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
-[![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph%20%2B%20HITL-orange.svg)](https://github.com/langchain-ai/langgraph)
-[![MCP](https://img.shields.io/badge/Protocol-Model%20Context%20Protocol%20(MCP)-purple.svg)](https://modelcontextprotocol.io/)
-[![DeepEval](https://img.shields.io/badge/Evals-DeepEval%20%7C%2050%2F50%20Passed-brightgreen.svg)](https://github.com/confident-ai/deepeval)
+[![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph%20%2B%20SQLite%20HITL-orange.svg)](https://github.com/langchain-ai/langgraph)
+[![MCP](https://img.shields.io/badge/Protocol-Streamable%20HTTP%20%2B%20stdio%20MCP-purple.svg)](https://modelcontextprotocol.io/)
+[![DeepEval](https://img.shields.io/badge/Evals-DeepEval%20%2B%2048%20CI%20Tests-brightgreen.svg)](https://github.com/confident-ai/deepeval)
 [![Langfuse](https://img.shields.io/badge/Observability-Langfuse%20OTel-cyan.svg)](https://langfuse.com/)
+[![AWS](https://img.shields.io/badge/Deploy-AWS%20EC2%20%7C%20ECR%20%7C%20SSM-FF9900.svg)](./docs/AWS_EC2_DEPLOY.md)
 [![LLM](https://img.shields.io/badge/Inference-Groq-black.svg)](https://groq.com/)
 
-An end-to-end, production-grade autonomous **Job-Search Agent** built on **LangGraph** (with **MemorySaver** & native **Human-in-the-Loop interrupts**), powered by **Groq** high-speed inference, connected to **dual real Model Context Protocol (MCP) servers** over `stdio`, and deeply traced via **Langfuse OpenTelemetry observability**.
+An end-to-end, production-grade full-stack **Autonomous AI Job-Search Agent** built on **LangGraph** (with **SQLite `AsyncSqliteSaver`** checkpointing & native **Human-in-the-Loop interrupts**), served via **FastAPI + React (Vite + Tailwind)**, powered by **Groq** inference, connected to **dual Model Context Protocol (MCP) servers** (Firecrawl over Streamable HTTP + custom FastMCP over `stdio`), deeply traced with **Langfuse OpenTelemetry**, and automatically deployed to **AWS EC2** via **GitHub Actions -> Amazon ECR -> AWS SSM + Caddy HTTPS**.
 
 The agent discovers, parses (via a **2-Stage Regex + LLM Hybrid Extractor**), evaluates, and persists qualifying AI/LLM engineering opportunities against candidate profiles while preventing hallucinations, rate-limit crashes, credit wastage, and duplicate entries. It is validated against a 25-golden benchmark dataset using **DeepEval** alongside unit tests for `RunGuard`, HITL, and Langfuse telemetry.
 
@@ -17,35 +18,31 @@ The agent discovers, parses (via a **2-Stage Regex + LLM Hybrid Extractor**), ev
 
 ```mermaid
 flowchart TD
-    User["User Query / Job Request"] --> Agent["LangGraph ReAct Agent (Groq LLM + MemorySaver)"]
+    Browser["React + Vite + Tailwind UI"] -->|"HTTPS (Caddy Reverse Proxy)"| API["FastAPI Server (8 REST APIs + SPA)"]
+    API -->|"thread_id + AsyncSqliteSaver"| Agent["LangGraph ReAct Agent (Groq LLM)"]
     Profile["Candidate Profile (profile.json)"] --> Agent
-    Agent <-->|"Pacing, Dedup, Dynamic Steps & interrupt()"| Guard["Unified RunGuard + Native HITL"]
-    Agent -.->|"OTel Traces, Guardrail Spans & Scores"| Langfuse["Langfuse Cloud Observability"]
-    
-    subgraph MultiServerMCP ["MultiServerMCPClient (stdio Transport)"]
+    Agent <-->|"TPM Pacing, Dedup, Dynamic Steps & interrupt()"| Guard["Unified RunGuard + Native HITL"]
+    Agent -.->|"OTel Traces, Guardrail Spans & 8 Scores"| Langfuse["Langfuse Cloud Observability"]
+
+    subgraph MultiServerMCP ["MultiServerMCPClient (Hybrid Transport)"]
         direction TB
-        Agent -->|"stdio JSON-RPC"| FirecrawlMCP["Firecrawl MCP Server (npx firecrawl-mcp)"]
+        Agent -->|"Streamable HTTP (Zero Node.js)"| FirecrawlMCP["Firecrawl Hosted MCP (38 -> 3 Tools)"]
         Agent -->|"stdio JSON-RPC"| JobStoreMCP["JobStore MCP Server (FastMCP Python)"]
     end
-    
-    subgraph Tools ["Unified Flat Toolset"]
-        FirecrawlMCP --> ToolsWeb["jobs_search\nfirecrawl_search\nfirecrawl_scrape"]
-        JobStoreMCP --> ToolsStore["save_job_to_csv\nread_saved_jobs"]
-    end
-    
-    ToolsWeb -->|"Stage 1 Regex + Stage 2 gpt-oss-20b"| Parser["2-Stage Hybrid JD Parser"]
-    ToolsWeb -.->|"Deterministic Replay"| Cache["Fixture Cache (data/fixtures/)"]
-    ToolsStore -->|"Atomic Append (>=60 & Unique URL)"| CSV[("jobs.csv (9-Column Schema)")]
+
+    FirecrawlMCP -->|"Stage 1 Regex + Stage 2 gpt-oss-20b"| Parser["2-Stage Hybrid JD Parser"]
+    FirecrawlMCP -.->|"Deterministic Replay"| Cache["Fixture Cache (data/fixtures/)"]
+    JobStoreMCP -->|"Atomic Append (>=60 & Unique URL)"| CSV[("jobs.csv + checkpoints.db (EBS)")]
 ```
 
 ---
 
 ## ✨ Key Engineering Highlights
 
-### 1. Dual Real MCP Subprocesses over `stdio`
-- **Web Retrieval**: Spawns official `npx -y firecrawl-mcp` to search live jobs, scrape full JD markdowns, and inspect company career pages.
-- **Persistent Storage**: Custom **`JobStore` FastMCP Server** built with Anthropic's official `mcp.server.fastmcp.FastMCP` package, enforcing all business constraints in server code rather than relying on probabilistic LLM prompts.
-- **Client Management**: Connected through `langchain-mcp-adapters` with `MultiServerMCPClient`, giving the agent a unified, flat tool interface.
+### 1. Hybrid Dual MCP Architecture (Streamable HTTP + `stdio`)
+- **Web Retrieval (Streamable HTTP)**: Connects directly to Firecrawl's remote Streamable HTTP MCP endpoint (`https://mcp.firecrawl.dev/v2/mcp`), filtering `38` remote tools down to `3` core job-search/scrape tools (`jobs_search`, `firecrawl_search`, `firecrawl_scrape`) — keeping the backend **100% pure Python** with zero Node.js/`npx` runtime overhead (with automatic `stdio` and offline-fixture fallbacks).
+- **Persistent Storage (`stdio` FastMCP)**: Custom **`JobStore` FastMCP Server** (`mcp_jobstore_server.py`) enforcing business constraints in Python server code rather than relying solely on probabilistic LLM prompts.
+- **Client Management**: Connected through `langchain-mcp-adapters` with `MultiServerMCPClient`, exposing a unified flat tool interface.
 
 ### 2. Token-Minified Schemas for Groq Rate-Limits
 - Raw MCP servers export massive JSON schemas (up to 20+ parameters and ~1,500 tokens per tool).
@@ -61,11 +58,11 @@ flowchart TD
 - **9-Column Schema**: `url`, `title`, `company`, `location`, `posted_date`, `match_score`, `matched_skills`, `missing_skills`, `reason`, `saved_at`.
 - **Out-of-Scope Guardrails**: Strictly bounded to job-search domain; requests for creative writing or weather are declined under 600 characters with 0 tool calls.
 
-### 5. Unified `RunGuard` & Native LangGraph HITL (`agent.py`)
+### 5. Unified `RunGuard` & Restart-Safe SQLite HITL (`agent.py`, `api.py`)
 - **Proactive Groq TPM Pacing**: Maintains a rolling 60-second sliding token window (`8,000 TPM` ceiling with `1,000 TPM` safety buffer) and applies silent cooldowns before 429 rate-limit errors occur, synchronized cleanly with `ChatGroq(max_retries=3)`.
-- **Native LangGraph HITL (`MemorySaver` + `interrupt()` + `Command(resume=...)`)**:
+- **Persistent LangGraph HITL (`AsyncSqliteSaver` + `interrupt()` + `Command(resume=...)`)**:
   - Caps initial batches at `10` jobs and triggers a stateful `interrupt()` when a query requests `> 10` or unbounded jobs (or when `require_save_approval=True` before `save_job_to_csv`).
-  - Persists graph state by `thread_id` and resumes seamlessly via `agent.aresume(thread_id, {"approved": True/False})`.
+  - Persists graph checkpoints and thread metadata in SQLite (`checkpoints.db`, WAL mode) so paused HITL runs survive server/container restarts and resume cleanly via `agent.aresume(thread_id, {"approved": True/False})`.
 - **Dynamic Step Ceiling**: Automatically scales recursion limits via `max_steps = max(8, int(capped_jobs * 2.5))` so multi-job searches never hit premature step failures.
 - **Runtime Deduplication Filter**: Intercepts identical `(tool_name, sorted_args)` calls per run and returns cached results immediately with structured logging.
 
@@ -79,45 +76,65 @@ flowchart TD
 - **HITL Session Correlation & Automated Scores**: Reuses the callback handler across `arun()` and `aresume()` keyed by `langfuse_session_id = thread_id`, and records 8 automated trace scores (`tool_calls_count`, `dedup_cache_hits`, `tpm_cooldown_count`, `requested_jobs`, `capped_jobs`, `hitl_interrupted`, `budget_exceeded`, `run_status`).
 - **Zero-Overhead Fallback**: Gracefully no-ops when Langfuse credentials are unset or template placeholders.
 
+### 8. Full-Stack UI, Multi-Stage Docker & AWS EC2 CI/CD (`api.py`, `frontend/`, `.github/workflows/ci-cd.yml`)
+- **FastAPI Backend (`api.py`)**: 8 REST endpoints (`/api/health`, `/api/profile` GET/PUT, `/api/profile/upload`, `/api/jobs`, `/api/jobs/export`, `/api/agent/run`, `/api/agent/resume`) with automatic agent cache invalidation on profile updates and static SPA serving.
+- **React + Vite + Tailwind Frontend (`frontend/`)**: Interactive **Agent Workspace** (HITL Approve/Reject modal, MCP tool-call inspector, RunGuard metrics, Langfuse trace links), **Saved Jobs** table with CSV export, and **Candidate Profile** resume uploader.
+- **2-Stage Pure-Python Docker & AWS CI/CD**: GitHub Actions runs **48 deterministic `pytest` checks** + React build (`ci` gate), builds the 2-stage container (`node:20-alpine` -> `python:3.11-slim`), pushes to **Amazon ECR**, and deploys to **AWS EC2** via **AWS SSM** (zero SSH port 22) with **EBS state persistence** (`/app/state`) and **Caddy HTTPS** ([deployment guide](./docs/AWS_EC2_DEPLOY.md)).
+
 ---
 
 ## 📁 Repository Structure
 
 ```text
 jobSearchagent/
+├── .github/workflows/
+│   └── ci-cd.yml                      # CI (48 pytest + Vite build) -> CD (ECR + EC2 SSM)
+├── docs/
+│   └── AWS_EC2_DEPLOY.md              # Step-by-step AWS EC2 + ECR + SSM + Caddy setup guide
+├── frontend/                          # React 18 + Vite + Tailwind CSS v4 web dashboard
+│   ├── src/components/
+│   │   ├── AgentWorkspace.jsx         # Agent runner, HITL modal, RunGuard & Langfuse link
+│   │   ├── SavedJobsView.jsx          # Saved jobs shortlist, filters & CSV export
+│   │   └── ProfileView.jsx            # Resume uploader & candidate preferences editor
+│   └── package.json
 ├── data/
-│   ├── agent_outputs_baseline.json   # Recorded agent outputs across 25 goldens
-│   ├── golden_dataset.json           # 25 benchmark goldens across 5 categories
-│   └── fixtures/                     # Cached JSON responses from Firecrawl MCP
+│   ├── agent_outputs_baseline.json    # Recorded agent outputs across 25 goldens
+│   ├── golden_dataset.json            # 25 benchmark goldens across 5 categories
+│   └── fixtures/                      # Cached JSON responses from Firecrawl MCP
 ├── src/
 │   └── jobsearchagent/
 │       ├── __init__.py
-│       ├── agent.py                  # LangGraph ReAct Agent, RunGuard & Native HITL
-│       ├── csv_tools.py              # CSVJobStore implementation
-│       ├── golden_dataset.py         # Golden dataset generator & schema
-│       ├── mcp_jobstore_server.py    # Dedicated FastMCP Server (stdio)
-│       ├── mcp_tools.py              # Dual MultiServerMCPClient, cache & 2-Stage JD Parser
-│       ├── observability.py          # Deep Langfuse OTel tracing, guardrail spans & scoring
+│       ├── agent.py                   # LangGraph ReAct Agent, RunGuard & SQLite HITL
+│       ├── api.py                     # FastAPI REST API + SPA static server
+│       ├── csv_tools.py               # CSVJobStore implementation
+│       ├── golden_dataset.py          # Golden dataset generator & schema
+│       ├── mcp_jobstore_server.py     # Dedicated FastMCP Server (stdio)
+│       ├── mcp_tools.py               # Streamable HTTP Firecrawl + stdio JobStore + 2-Stage Parser
+│       ├── observability.py           # Deep Langfuse OTel tracing, guardrail spans & scoring
 │       ├── profile_builder.py        # Resume extraction & authentic skill parser
 │       └── evals/
 │           ├── __init__.py
-│           └── groq_judge.py         # Groq LLM-as-a-Judge adapter for DeepEval
+│           └── groq_judge.py          # Groq LLM-as-a-Judge adapter for DeepEval
 ├── tests/
-│   ├── conftest.py                   # Windows async loop policy configuration
-│   ├── test_agent_evals.py           # DeepEval test suite (25 benchmark tests)
-│   ├── test_observability.py         # Langfuse observability & scoring unit tests
-│   ├── test_profile_builder.py       # Profile extraction unit tests
-│   ├── test_profile_eval.py          # Profile faithfulness G-Eval test
-│   └── test_runguard.py              # RunGuard, TPM pacing & LangGraph HITL tests
+│   ├── conftest.py                    # Windows async loop policy configuration
+│   ├── test_agent_evals.py            # DeepEval suite + 25 deterministic step-efficiency tests
+│   ├── test_api.py                    # FastAPI, profile reload & SQLite restart-safe HITL tests
+│   ├── test_mcp_transport.py          # Streamable HTTP & offline fallback MCP tests
+│   ├── test_observability.py          # Langfuse observability & scoring unit tests
+│   ├── test_profile_builder.py        # Profile extraction unit tests
+│   ├── test_profile_eval.py           # Profile faithfulness G-Eval test
+│   └── test_runguard.py               # RunGuard, TPM pacing & LangGraph HITL tests
 ├── scripts/
-│   ├── prove_mcp_routing.py          # Proves live subprocess spawning & cache replay
-│   ├── record_agent_outputs.py       # Baseline recording runner
-│   ├── rerecord_specific_goldens.py  # Targeted golden re-recording script
-│   ├── test_phase2_agent.py          # Search & read verification
-│   └── test_phase3_agent.py          # Match & save verification
-├── jobs.csv                          # Primary production job store
-├── test_jobs.csv                     # Isolated test job store
-├── pyproject.toml                    # UV project configuration & dependencies
+│   ├── prove_mcp_routing.py           # Proves MCP routing & fixture cache replay
+│   ├── record_agent_outputs.py        # Baseline recording runner
+│   ├── rerecord_specific_goldens.py   # Targeted golden re-recording script
+│   ├── test_phase2_agent.py           # Search & read verification
+│   └── test_phase3_agent.py           # Match & save verification
+├── Dockerfile                         # 2-stage container (Node builder -> pure-Python runtime)
+├── .dockerignore
+├── jobs.csv                           # Primary production job store
+├── test_jobs.csv                      # Isolated test job store
+├── pyproject.toml                     # UV project configuration & dependencies
 └── README.md
 ```
 
@@ -127,8 +144,8 @@ jobSearchagent/
 
 ### Prerequisites
 - **Python**: 3.11 or higher
-- **Node.js**: v18+ (with `npx` installed)
 - **uv**: Modern, fast Python package manager (`pip install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`)
+- **Node.js**: v20+ *(only needed to build/develop `frontend/` locally or if using optional `stdio` Firecrawl fallback)*
 
 ### 1. Clone & Install Dependencies
 ```bash
@@ -165,7 +182,21 @@ LANGFUSE_TRACING_ENVIRONMENT=development
 
 ## 💻 Usage
 
-### Extract Profile from Resume
+### Run the Full-Stack Web App Locally
+Build the React UI once (or run Vite in dev mode) and start FastAPI:
+```bash
+# 1. Build React frontend (served automatically by FastAPI on port 8000)
+cd frontend && npm install && npm run build && cd ..
+
+# 2. Start FastAPI backend + built UI
+uv run uvicorn jobsearchagent.api:app --host 127.0.0.1 --port 8000
+```
+Open **`http://127.0.0.1:8000`** (or run `cd frontend && npm run dev` on port `5173` for hot-reload dev).
+
+### Deploy to AWS EC2 via GitHub Actions
+See the step-by-step guide in [`docs/AWS_EC2_DEPLOY.md`](./docs/AWS_EC2_DEPLOY.md) for setting up Amazon ECR, EC2 IAM Role, SSM Session Manager, Caddy HTTPS, and GitHub Actions CI/CD.
+
+### Extract Profile from Resume (CLI)
 Extract an authentic candidate profile from a PDF resume without inventing unmentioned skills:
 ```bash
 uv run python -m jobsearchagent.profile_builder resume.pdf
@@ -229,8 +260,8 @@ uv run pytest tests/test_agent_evals.py -v
 # Run deterministic step efficiency tests only (instant 0ms execution)
 uv run pytest tests/test_agent_evals.py -k "test_step_efficiency_deterministic" -v
 
-# Run RunGuard, LangGraph HITL, and Langfuse observability unit tests
-uv run pytest tests/test_runguard.py tests/test_observability.py -v
+# Run full CI suite (48 deterministic unit, API, MCP transport, RunGuard, HITL & step-efficiency tests)
+uv run pytest tests/test_api.py tests/test_mcp_transport.py tests/test_observability.py tests/test_runguard.py tests/test_profile_builder.py tests/test_agent_evals.py -k "test_api or test_mcp_transport or test_observability or test_runguard or test_profile_builder or test_step_efficiency_deterministic" -v
 ```
 
 ### Benchmark Results:
