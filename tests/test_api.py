@@ -1,0 +1,283 @@
+"""FastAPI integration tests for JobSearchAgent backend & static UI serving."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from jobsearchagent.api import AgentRuntimeManager, create_app
+from jobsearchagent.csv_tools import CSVJobStore
+from jobsearchagent.profile_builder import UserProfile
+
+
+def test_health_and_spa_serving(monkeypatch, tmp_path):
+    """Verify /api/health returns runtime diagnostics and serves built React index.html."""
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>JobSearchAgent UI</body></html>", encoding="utf-8")
+
+    monkeypatch.setenv("JOB_CSV_PATH", str(tmp_path / "jobs.csv"))
+    monkeypatch.setenv("JOB_PROFILE_PATH", str(tmp_path / "profile.json"))
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-123")
+
+    app = create_app(frontend_dist_dir=dist_dir)
+    client = TestClient(app)
+
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert body["firecrawl_transport"] == "streamable_http"
+    assert body["profile_exists"] is False
+
+    spa_res = client.get("/")
+    assert spa_res.status_code == 200
+    assert "JobSearchAgent UI" in spa_res.text
+
+
+def test_profile_get_update_and_upload(monkeypatch, tmp_path):
+    """Verify reading, updating, and uploading resumes to profile.json."""
+    profile_path = tmp_path / "profile.json"
+    monkeypatch.setenv("JOB_PROFILE_PATH", str(profile_path))
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist")
+    client = TestClient(app)
+
+    # Initial empty state
+    res0 = client.get("/api/profile")
+    assert res0.status_code == 200
+    assert res0.json()["exists"] is False
+
+    # Update profile preferences
+    put_res = client.put(
+        "/api/profile",
+        json={
+            "target_roles": ["AI Engineer", "RAG Engineer"],
+            "skills": ["Python", "LangGraph"],
+            "years_experience": 1.5,
+            "max_experience_years": 3.0,
+            "locations": ["Bengaluru", "Remote"],
+            "include_keywords": ["LLM"],
+            "exclude_keywords": ["Senior Director"],
+        },
+    )
+    assert put_res.status_code == 200
+    assert put_res.json()["profile"]["target_roles"] == ["AI Engineer", "RAG Engineer"]
+    assert profile_path.exists()
+
+    # Upload resume text file (mock LLM extractor)
+    monkeypatch.setattr(
+        "jobsearchagent.api.extract_profile_with_llm",
+        lambda _text: UserProfile(
+            target_roles=["AI Engineer"],
+            skills=["Python", "FastAPI", "HallucinatedSkill"],
+            years_experience=2.0,
+            max_experience_years=3.0,
+            locations=["Remote"],
+        ),
+    )
+    upload_res = client.post(
+        "/api/profile/upload",
+        files={"file": ("resume.txt", b"Built AI agents using Python and FastAPI.", "text/plain")},
+    )
+    assert upload_res.status_code == 200
+    data = upload_res.json()
+    assert data["profile"]["skills"] == ["Python", "FastAPI"]
+    assert data["rejected_unverified_skills"] == ["HallucinatedSkill"]
+
+
+def test_jobs_list_and_export(monkeypatch, tmp_path):
+    """Verify /api/jobs lists CSV rows newest-first and /api/jobs/export returns CSV."""
+    csv_path = tmp_path / "jobs.csv"
+    monkeypatch.setenv("JOB_CSV_PATH", str(csv_path))
+
+    store = CSVJobStore(csv_path=csv_path)
+    store.save_job(
+        url="https://example.com/job-1",
+        title="Junior AI Engineer",
+        company="Acme AI",
+        location="Bengaluru",
+        match_score=82,
+        matched_skills=["Python", "LangGraph"],
+        missing_skills=["Kubernetes"],
+        reason="Strong fit",
+    )
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist")
+    client = TestClient(app)
+
+    res = client.get("/api/jobs")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["total"] == 1
+    assert payload["average_score"] == 82.0
+    assert payload["jobs"][0]["title"] == "Junior AI Engineer"
+
+    exp = client.get("/api/jobs/export")
+    assert exp.status_code == 200
+    assert "Junior AI Engineer" in exp.text
+
+
+def test_agent_run_and_hitl_resume(monkeypatch, tmp_path):
+    """Verify /api/agent/run pauses on HITL interrupt and /api/agent/resume continues the thread."""
+    import asyncio
+
+    mock_agent = AsyncMock()
+    mock_agent.arun.return_value = {
+        "answer": "Paused awaiting approval.",
+        "tool_calls": [],
+        "thread_id": "thread-hitl-1",
+        "trace_id": "trace-abc",
+        "trace_url": "https://cloud.langfuse.com/trace/trace-abc",
+        "interrupted": True,
+        "interrupt_data": {"action": "save_job_to_csv", "prompt": "Approve save?"},
+        "guardrail": {"target_jobs": 1, "requested_jobs": 1, "max_steps": 8, "dedup_hits": 0, "tpm_cooldowns": 0},
+    }
+    mock_agent.aresume.return_value = {
+        "answer": "Job saved successfully.",
+        "tool_calls": [{"tool": "save_job_to_csv", "args": {"title": "AI Engineer"}, "id": "tc-1"}],
+        "thread_id": "thread-hitl-1",
+        "trace_id": "trace-abc",
+        "trace_url": "https://cloud.langfuse.com/trace/trace-abc",
+        "interrupted": False,
+        "interrupt_data": None,
+        "guardrail": {"target_jobs": 1, "requested_jobs": 1, "max_steps": 8, "dedup_hits": 0, "tpm_cooldowns": 0},
+    }
+
+    manager = AgentRuntimeManager(csv_path=tmp_path / "jobs.csv", checkpoint_path=tmp_path / "checkpoints.db")
+    mock_agent.aclose = AsyncMock()
+    manager._agents[(True, True)] = mock_agent
+    manager._locks[(True, True)] = asyncio.Lock()
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", runtime_manager=manager)
+    client = TestClient(app)
+
+    run_res = client.post(
+        "/api/agent/run",
+        json={"question": "Find AI jobs", "require_save_approval": True},
+    )
+    assert run_res.status_code == 200
+    assert run_res.json()["interrupted"] is True
+    assert run_res.json()["thread_id"] == "thread-hitl-1"
+
+    resume_res = client.post(
+        "/api/agent/resume",
+        json={"thread_id": "thread-hitl-1", "approved": True},
+    )
+    assert resume_res.status_code == 200
+    assert resume_res.json()["interrupted"] is False
+    assert "Job saved successfully." in resume_res.json()["answer"]
+
+
+def test_profile_update_invalidates_cached_agents_and_uses_env_path(monkeypatch, tmp_path):
+    """Verify profile writes invalidate cached agents and load_user_profile honors JOB_PROFILE_PATH."""
+    import asyncio
+    from jobsearchagent.agent import load_user_profile
+
+    profile_path = tmp_path / "custom_profile.json"
+    monkeypatch.setenv("JOB_PROFILE_PATH", str(profile_path))
+
+    manager = AgentRuntimeManager(csv_path=tmp_path / "jobs.csv", checkpoint_path=tmp_path / "checkpoints.db")
+    fake_agent = AsyncMock()
+    fake_agent.aclose = AsyncMock()
+    manager._agents[(False, True)] = fake_agent
+    manager._locks[(False, True)] = asyncio.Lock()
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", runtime_manager=manager)
+    client = TestClient(app)
+
+    put_res = client.put(
+        "/api/profile",
+        json={
+            "target_roles": ["MLOps Engineer"],
+            "skills": ["Docker", "AWS", "Python"],
+            "years_experience": 2.0,
+            "max_experience_years": 4.0,
+            "locations": ["Remote"],
+            "include_keywords": [],
+            "exclude_keywords": [],
+        },
+    )
+    assert put_res.status_code == 200
+    assert len(manager._agents) == 0
+
+    loaded = load_user_profile()
+    assert loaded["target_roles"] == ["MLOps Engineer"]
+    assert loaded["max_experience_years"] == 4.0
+
+
+@pytest.mark.asyncio
+async def test_sqlite_hitl_persists_across_manager_restart(tmp_path):
+    """Verify paused LangGraph HITL state in SQLite survives a full manager/server restart."""
+    import aiosqlite
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command
+    from typing_extensions import TypedDict
+    from jobsearchagent.agent import RunGuard
+    from jobsearchagent.api import AgentRuntimeManager
+
+    ckpt_path = tmp_path / "checkpoints.db"
+    saved = []
+
+    @tool
+    def save_job_to_csv(title: str, company: str) -> str:
+        """Save job to CSV."""
+        saved.append({"title": title, "company": company})
+        return f"Saved {title} at {company}"
+
+    guard = RunGuard(require_save_approval=True)
+    guarded_save = guard.wrap_tool(save_job_to_csv)
+
+    class S(TypedDict):
+        result: str
+
+    async def node(_state: S):
+        return {"result": await guarded_save.ainvoke({"title": "AI Eng", "company": "Plansom"})}
+
+    def build_graph(saver):
+        b = StateGraph(S)
+        b.add_node("save_node", node)
+        b.add_edge(START, "save_node")
+        b.add_edge("save_node", END)
+        return b.compile(checkpointer=saver)
+
+    # Boot 1: Pause on HITL interrupt and persist to SQLite
+    async with aiosqlite.connect(str(ckpt_path)) as conn1:
+        saver1 = AsyncSqliteSaver(conn1)
+        await saver1.setup()
+        g1 = build_graph(saver1)
+        out1 = await g1.ainvoke({}, config={"configurable": {"thread_id": "persist-thread-1"}})
+        assert "__interrupt__" in out1
+        assert len(saved) == 0
+
+    mgr1 = AgentRuntimeManager(csv_path=tmp_path / "jobs.csv", checkpoint_path=ckpt_path)
+    mgr1._save_thread_metadata(
+        thread_id="persist-thread-1",
+        require_save_approval=True,
+        include_csv_tools=True,
+        requested_jobs=1,
+    )
+
+    # Boot 2: Fresh manager & fresh SQLite connection (simulating container redeploy)
+    mgr2 = AgentRuntimeManager(csv_path=tmp_path / "jobs.csv", checkpoint_path=ckpt_path)
+    meta = mgr2._load_thread_metadata("persist-thread-1")
+    assert meta == (True, True, 1)
+
+    async with aiosqlite.connect(str(ckpt_path)) as conn2:
+        saver2 = AsyncSqliteSaver(conn2)
+        await saver2.setup()
+        ckpt = await saver2.aget_tuple({"configurable": {"thread_id": "persist-thread-1"}})
+        assert ckpt is not None
+        g2 = build_graph(saver2)
+        out2 = await g2.ainvoke(
+            Command(resume={"approved": True}),
+            config={"configurable": {"thread_id": "persist-thread-1"}},
+        )
+        assert len(saved) == 1
+        assert "Saved AI Eng at Plansom" in out2["result"]

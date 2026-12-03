@@ -46,9 +46,10 @@ PROFILE_PATH = Path(__file__).resolve().parents[2] / "profile.json"
 
 
 def load_user_profile() -> Dict[str, Any]:
-    """Load profile.json if present."""
-    if PROFILE_PATH.exists():
-        return json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+    """Load profile.json from JOB_PROFILE_PATH env var or default PROFILE_PATH."""
+    path = Path(os.getenv("JOB_PROFILE_PATH", str(PROFILE_PATH)))
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
     return {}
 
 
@@ -66,7 +67,7 @@ def build_system_prompt(profile: Optional[Dict[str, Any]] = None) -> str:
         "CANDIDATE PROFILE:\n"
         f"- Target Roles: {', '.join(target_roles)}\n"
         f"- Preferred Locations: {', '.join(locations)}\n"
-        f"- Max Experience Required: {max_exp} years (Junior / Entry-level to 2.5 years)\n"
+        f"- Max Experience Required: {max_exp} years\n"
         f"- Candidate Skills: {', '.join(skills[:35])}\n\n"
         "AVAILABLE TOOLS:\n"
         "1. `jobs_search`: Search job postings by query, location, and keywords.\n"
@@ -89,7 +90,7 @@ def build_system_prompt(profile: Optional[Dict[str, Any]] = None) -> str:
         "   - Compare the job posting against the candidate profile.\n"
         "   - Calculate `match_score` from 0 to 100 based on:\n"
         "       * Target role match\n"
-        "       * Experience requirement (must be <= 2.5 years for high score; deduct heavily if senior/5+ years)\n"
+        f"       * Experience requirement (must be <= {max_exp} years for high score; deduct heavily if senior/5+ years)\n"
         "       * Matched technical skills vs missing required skills\n"
         "   - Identify `matched_skills` (skills present in both resume and job) and `missing_skills` (skills the job demands that candidate lacks).\n"
         "   - Write a clear 1-2 sentence `reason`.\n\n"
@@ -122,7 +123,7 @@ def build_phase2_system_prompt(profile: Optional[Dict[str, Any]] = None) -> str:
         "CANDIDATE PROFILE:\n"
         f"- Target Roles: {', '.join(target_roles)}\n"
         f"- Preferred Locations: {', '.join(locations)}\n"
-        f"- Max Experience Required: {max_exp} years (Junior / Entry-level to 2.5 years)\n"
+        f"- Max Experience Required: {max_exp} years\n"
         f"- Candidate Skills: {', '.join(skills[:35])}\n\n"
         "AVAILABLE TOOLS:\n"
         "1. `jobs_search`: Search job postings by query, location, and keywords.\n"
@@ -444,6 +445,7 @@ class JobSearchAgent:
         target_jobs: int = 1,
         tpm_limit: int = 8000,
         checkpointer: Optional[Any] = None,
+        checkpoint_path: Optional[Path | str] = None,
         enable_hitl: bool = True,
         require_save_approval: bool = False,
         user_id: Optional[str] = None,
@@ -453,7 +455,12 @@ class JobSearchAgent:
         self.tools = tools
         self.include_csv_tools = include_csv_tools
         self.target_jobs = target_jobs
+        self._explicit_checkpointer = checkpointer
+        env_ckpt = os.getenv("JOB_CHECKPOINT_PATH", "").strip()
+        raw_ckpt = checkpoint_path if checkpoint_path is not None else (env_ckpt or None)
+        self.checkpoint_path: Optional[Path] = Path(raw_ckpt) if raw_ckpt else None
         self.checkpointer = checkpointer if checkpointer is not None else MemorySaver()
+        self._sqlite_conn: Optional[Any] = None
         self.enable_hitl = enable_hitl
         self.require_save_approval = require_save_approval
         self.user_id = user_id or os.getenv("JOBSEARCH_USER_ID", "candidate-local")
@@ -481,8 +488,33 @@ class JobSearchAgent:
         self.csv_path = csv_path
         self._graph = None
 
+    async def _init_persistent_checkpointer(self) -> None:
+        """Initialize AsyncSqliteSaver when checkpoint_path is configured and no explicit checkpointer was passed."""
+        if self._explicit_checkpointer is not None or self.checkpoint_path is None:
+            return
+        if self._sqlite_conn is not None:
+            return
+        import aiosqlite
+        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+        self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = await aiosqlite.connect(str(self.checkpoint_path))
+        saver = AsyncSqliteSaver(conn)
+        await saver.setup()
+        self._sqlite_conn = conn
+        self.checkpointer = saver
+        logger.info("Initialized persistent SQLite HITL checkpointer at %s", self.checkpoint_path)
+
+    async def aclose(self) -> None:
+        """Close persistent SQLite checkpointer connection if open."""
+        if self._sqlite_conn is not None:
+            await self._sqlite_conn.close()
+            self._sqlite_conn = None
+
     async def initialize(self) -> None:
         """Connect to MCP servers and compile the LangGraph ReAct agent with RunGuard and checkpointer."""
+        await self._init_persistent_checkpointer()
+
         if self.tools is None:
             raw_tools = await load_mcp_agent_tools(
                 csv_path=self.csv_path,
@@ -767,8 +799,11 @@ async def run_agent_async(
 ) -> Dict[str, Any]:
     """Helper entrypoint returning answer and tool calls."""
     agent = JobSearchAgent(csv_path=csv_path, target_jobs=target_jobs or 1)
-    await agent.initialize()
-    return await agent.arun(question, target_jobs=target_jobs, thread_id=thread_id)
+    try:
+        await agent.initialize()
+        return await agent.arun(question, target_jobs=target_jobs, thread_id=thread_id)
+    finally:
+        await agent.aclose()
 
 
 def run_agent(
