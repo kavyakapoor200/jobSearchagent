@@ -43,7 +43,7 @@ def test_profile_json_skill_faithfulness() -> None:
     resume_text = extract_text_from_file(resume_path)
 
     # 3. DeepEval Groq Judge
-    judge_model = os.getenv("GROQ_JUDGE_MODEL", "qwen/qwen3.8-27b")
+    judge_model = os.getenv("GROQ_JUDGE_MODEL", "openai/gpt-oss-20b")
     groq_judge = GroqJudge(model_name=judge_model)
 
     # 4. Strict G-Eval Metric with step-by-step scoring rules
@@ -51,7 +51,7 @@ def test_profile_json_skill_faithfulness() -> None:
         name="Skill Faithfulness",
         evaluation_steps=[
             "The INPUT is a resume. The ACTUAL_OUTPUT is a list of skills extracted from it.",
-            "For each skill in the ACTUAL_OUTPUT, find the place in the resume that clearly states it.",
+            "For each skill in the ACTUAL_OUTPUT, find the place anywhere in the resume (Summary, Skills, Experience, or Projects) that explicitly names it.",
             "Accept the exact name or a standard alternate name (for example RAG = retrieval-augmented generation, LLM = large language model).",
             "Do not accept a skill that is only implied, guessed, or related to something in the resume.",
             "Count the skills that have no clear support in the resume.",

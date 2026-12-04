@@ -9,8 +9,19 @@ export default function App() {
   const [activeTab, setActiveTab] = useState("agent");
   const [health, setHealth] = useState(null);
   const [profile, setProfile] = useState(null);
+  const [profileExists, setProfileExists] = useState(false);
   const [jobsData, setJobsData] = useState({ total: 0, average_score: 0, jobs: [] });
   const [loadingJobs, setLoadingJobs] = useState(false);
+
+  const refreshProfile = useCallback(async () => {
+    try {
+      const res = await api.getProfile();
+      setProfile(res.profile);
+      setProfileExists(Boolean(res.exists));
+    } catch {
+      // keep existing state on transient errors
+    }
+  }, []);
 
   const refreshJobs = useCallback(async () => {
     setLoadingJobs(true);
@@ -26,12 +37,9 @@ export default function App() {
 
   useEffect(() => {
     api.getHealth().then(setHealth).catch(() => {});
-    api
-      .getProfile()
-      .then((res) => setProfile(res.profile))
-      .catch(() => {});
+    refreshProfile();
     refreshJobs();
-  }, [refreshJobs]);
+  }, [refreshProfile, refreshJobs]);
 
   const tabs = [
     { id: "agent", label: "Agent Workspace", icon: Bot },
@@ -113,7 +121,11 @@ export default function App() {
       {/* Main Content */}
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
         {activeTab === "agent" && (
-          <AgentWorkspace onJobsUpdated={refreshJobs} />
+          <AgentWorkspace
+            onJobsUpdated={refreshJobs}
+            profileExists={profileExists}
+            onGoToProfile={() => setActiveTab("profile")}
+          />
         )}
         {activeTab === "jobs" && (
           <SavedJobsView
@@ -125,7 +137,16 @@ export default function App() {
         {activeTab === "profile" && (
           <ProfileView
             profileData={profile}
-            onProfileUpdated={(updated) => setProfile(updated)}
+            profileExists={profileExists}
+            onRefreshProfile={refreshProfile}
+            onProfileUpdated={(updated) => {
+              setProfile(updated);
+              setProfileExists(true);
+            }}
+            onProfileDeleted={(resetProfile) => {
+              setProfile(resetProfile);
+              setProfileExists(false);
+            }}
           />
         )}
       </main>

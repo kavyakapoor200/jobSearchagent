@@ -21,7 +21,11 @@ const PRESET_PROMPTS = [
   "Check my currently saved jobs and summarize what is shortlisted.",
 ];
 
-export default function AgentWorkspace({ onJobsUpdated }) {
+export default function AgentWorkspace({
+  onJobsUpdated,
+  profileExists = true,
+  onGoToProfile,
+}) {
   const [question, setQuestion] = useState(PRESET_PROMPTS[0]);
   const [targetJobs, setTargetJobs] = useState("");
   const [requireSaveApproval, setRequireSaveApproval] = useState(false);
@@ -33,6 +37,10 @@ export default function AgentWorkspace({ onJobsUpdated }) {
   const handleRun = async (e) => {
     e.preventDefault();
     if (!question.trim()) return;
+    if (!profileExists) {
+      setError("Upload your resume first.");
+      return;
+    }
 
     setLoading(true);
     setError("");
@@ -75,6 +83,24 @@ export default function AgentWorkspace({ onJobsUpdated }) {
 
   return (
     <div className="space-y-6">
+      {!profileExists && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+            <span>Upload your resume first to personalize search & matching.</span>
+          </div>
+          {onGoToProfile && (
+            <button
+              type="button"
+              onClick={onGoToProfile}
+              className="rounded-lg bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/30"
+            >
+              Upload Resume →
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Query Builder Card */}
       <form
         onSubmit={handleRun}

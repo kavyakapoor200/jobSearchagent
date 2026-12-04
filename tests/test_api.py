@@ -39,8 +39,41 @@ def test_health_and_spa_serving(monkeypatch, tmp_path):
     assert "JobSearchAgent UI" in spa_res.text
 
 
-def test_profile_get_update_and_upload(monkeypatch, tmp_path):
-    """Verify reading, updating, and uploading resumes to profile.json."""
+def _realistic_resume_bytes() -> bytes:
+    text = "\n".join(
+        [
+            "Kavya Test",
+            "kavya.test@example.com | +91-9876543210 | github.com/kavyatest",
+            "",
+            "Summary",
+            "AI Engineer experienced in building production Python services, FastAPI backends, and agent workflows.",
+            "",
+            "Technical Skills",
+            "Python, FastAPI, Docker, PostgreSQL, pytest, REST APIs, LangGraph",
+            "",
+            "Work Experience",
+            "AI Engineer Intern - Sample Corp (2025 - 2026) | Remote",
+            "- Built AI agents using Python and FastAPI for automated candidate screening, structured document parsing, and evaluation.",
+            "- Deployed containerized REST services in Docker with automated pytest regression suites, health monitoring, and metrics.",
+            "- Integrated PostgreSQL persistence, retry-safe API clients, and token-rate guardrails across multi-step orchestration pipelines.",
+            "- Collaborated closely with backend teams to expose tool workflows via FastMCP and standardize error handling.",
+            "",
+            "Projects",
+            "Resume Matcher | Python, FastAPI, LangGraph, Qdrant",
+            "- Created deterministic validation and LLM extraction services to match technical resumes against role criteria.",
+            "- Reduced false positives by cross-verifying extracted competencies directly against source text lines and headings.",
+            "- Implemented REST endpoints, CSV export pipelines, and interactive React dashboard components with unit test coverage.",
+            "",
+            "Education",
+            "B.Tech in Electronics and Communication Engineering (2022 - 2026) - CGPA 8.5",
+            "Coursework in algorithms, software design, databases, operating systems, computer networks, and applied machine learning systems.",
+        ]
+    )
+    return text.encode("utf-8")
+
+
+def test_profile_get_update_delete_and_upload(monkeypatch, tmp_path):
+    """Verify reading, updating, deleting, and uploading resumes to profile.json."""
     profile_path = tmp_path / "profile.json"
     monkeypatch.setenv("JOB_PROFILE_PATH", str(profile_path))
 
@@ -82,12 +115,59 @@ def test_profile_get_update_and_upload(monkeypatch, tmp_path):
     )
     upload_res = client.post(
         "/api/profile/upload",
-        files={"file": ("resume.txt", b"Built AI agents using Python and FastAPI.", "text/plain")},
+        files={"file": ("resume.txt", _realistic_resume_bytes(), "text/plain")},
     )
     assert upload_res.status_code == 200
     data = upload_res.json()
     assert data["profile"]["skills"] == ["Python", "FastAPI"]
     assert data["rejected_unverified_skills"] == ["HallucinatedSkill"]
+    assert data["validation"]["is_valid"] is True
+
+    # Delete profile removes profile.json cleanly
+    del_res = client.delete("/api/profile")
+    assert del_res.status_code == 200
+    assert del_res.json()["status"] == "deleted"
+    assert del_res.json()["exists"] is False
+    assert not profile_path.exists()
+
+
+def test_profile_upload_rejects_non_resume_without_overwriting(monkeypatch, tmp_path):
+    """Non-resume gibberish must be rejected (400) before LLM call without wiping existing profile.json."""
+    profile_path = tmp_path / "profile.json"
+    existing_profile = UserProfile(target_roles=["AI Engineer"], skills=["Python"], locations=["Remote"])
+    profile_path.write_text(existing_profile.model_dump_json(), encoding="utf-8")
+    monkeypatch.setenv("JOB_PROFILE_PATH", str(profile_path))
+
+    llm_called = False
+
+    def fail_if_called(_text):
+        nonlocal llm_called
+        llm_called = True
+        return existing_profile
+
+    monkeypatch.setattr("jobsearchagent.api.extract_profile_with_llm", fail_if_called)
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist")
+    client = TestClient(app)
+
+    bad_res = client.post(
+        "/api/profile/upload",
+        files={"file": ("random.txt", b"atrangi random text hello world recipe 123", "text/plain")},
+    )
+    assert bad_res.status_code == 400
+    assert llm_called is False
+    assert json.loads(profile_path.read_text(encoding="utf-8"))["skills"] == ["Python"]
+
+
+def test_agent_run_requires_uploaded_profile(monkeypatch, tmp_path):
+    """Running the agent without an existing profile.json returns 400 'Upload your resume first.'."""
+    monkeypatch.setenv("JOB_PROFILE_PATH", str(tmp_path / "missing_profile.json"))
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist")
+    client = TestClient(app)
+
+    res = client.post("/api/agent/run", json={"question": "Find AI jobs"})
+    assert res.status_code == 400
+    assert "Upload your resume first" in res.json()["detail"]
 
 
 def test_jobs_list_and_export(monkeypatch, tmp_path):
@@ -125,6 +205,13 @@ def test_jobs_list_and_export(monkeypatch, tmp_path):
 def test_agent_run_and_hitl_resume(monkeypatch, tmp_path):
     """Verify /api/agent/run pauses on HITL interrupt and /api/agent/resume continues the thread."""
     import asyncio
+
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(
+        UserProfile(target_roles=["AI Engineer"], skills=["Python"], locations=["Remote"]).model_dump_json(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JOB_PROFILE_PATH", str(profile_path))
 
     mock_agent = AsyncMock()
     mock_agent.arun.return_value = {

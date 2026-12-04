@@ -1,8 +1,14 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, FileUp, Loader2, Save, UserCheck } from "lucide-react";
+import { CheckCircle2, FileUp, Loader2, RefreshCw, Save, Trash2, UserCheck } from "lucide-react";
 import { api } from "../api";
 
-export default function ProfileView({ profileData, onProfileUpdated }) {
+export default function ProfileView({
+  profileData,
+  profileExists = false,
+  onRefreshProfile,
+  onProfileUpdated,
+  onProfileDeleted,
+}) {
   const [form, setForm] = useState({
     target_roles: "",
     locations: "",
@@ -14,6 +20,8 @@ export default function ProfileView({ profileData, onProfileUpdated }) {
   });
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
 
@@ -40,8 +48,12 @@ export default function ProfileView({ profileData, onProfileUpdated }) {
     setErrorMsg("");
     try {
       const res = await api.uploadResume(file);
+      const rejectedCount = res.rejected_unverified_skills?.length || 0;
+      const rejectedNote = rejectedCount
+        ? ` (${rejectedCount} unverified skill${rejectedCount > 1 ? "s" : ""} filtered)`
+        : "";
       setStatusMsg(
-        `Extracted ${res.profile.skills.length} verified skills from ${file.name}.`
+        `Extracted ${res.profile.skills.length} verified skills from ${file.name}${rejectedNote}.`
       );
       if (onProfileUpdated) onProfileUpdated(res.profile);
     } catch (err) {
@@ -65,11 +77,15 @@ export default function ProfileView({ profileData, onProfileUpdated }) {
         .filter(Boolean);
 
     try {
+      const parsedYears =
+        form.years_experience === "" ? 0 : Number(form.years_experience);
+      const parsedMaxExp =
+        form.max_experience_years === "" ? 3 : Number(form.max_experience_years);
       const res = await api.updateProfile({
         target_roles: splitCsv(form.target_roles),
         locations: splitCsv(form.locations),
-        years_experience: Number(form.years_experience) || 0,
-        max_experience_years: Number(form.max_experience_years) || 3,
+        years_experience: Number.isFinite(parsedYears) ? parsedYears : 0,
+        max_experience_years: Number.isFinite(parsedMaxExp) ? parsedMaxExp : 3,
         include_keywords: splitCsv(form.include_keywords),
         exclude_keywords: splitCsv(form.exclude_keywords),
         skills: form.skills,
@@ -80,6 +96,33 @@ export default function ProfileView({ profileData, onProfileUpdated }) {
       setErrorMsg(err.message || "Failed to save profile.");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDeleteProfile = async () => {
+    setDeleting(true);
+    setStatusMsg("");
+    setErrorMsg("");
+    try {
+      const res = await api.deleteProfile();
+      setStatusMsg("Saved profile removed from disk.");
+      if (onProfileDeleted) onProfileDeleted(res.profile);
+    } catch (err) {
+      setErrorMsg(err.message || "Failed to delete profile.");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleRefresh = async () => {
+    if (!onRefreshProfile) return;
+    setRefreshing(true);
+    setStatusMsg("");
+    setErrorMsg("");
+    try {
+      await onRefreshProfile();
+    } finally {
+      setRefreshing(false);
     }
   };
 
@@ -138,25 +181,53 @@ export default function ProfileView({ profileData, onProfileUpdated }) {
         onSubmit={handleSavePreferences}
         className="space-y-5 rounded-2xl border border-slate-800 bg-slate-900/70 p-6 lg:col-span-2"
       >
-        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div className="flex items-center gap-2">
             <UserCheck className="h-5 w-5 text-emerald-400" />
             <h2 className="text-base font-semibold text-white">
               Candidate Profile (<code>profile.json</code>)
             </h2>
           </div>
-          <button
-            type="submit"
-            disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
-          >
-            {saving ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Save className="h-3.5 w-3.5" />
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={refreshing || saving || deleting}
+              title="Refresh profile from disk"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+              Refresh
+            </button>
+            {profileExists && (
+              <button
+                type="button"
+                onClick={handleDeleteProfile}
+                disabled={deleting || saving || uploading}
+                title="Delete saved profile from disk"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                {deleting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                Delete
+              </button>
             )}
-            Save Changes
-          </button>
+            <button
+              type="submit"
+              disabled={saving || deleting}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {saving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              Save Changes
+            </button>
+          </div>
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2">

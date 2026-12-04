@@ -12,7 +12,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -55,6 +55,259 @@ class UserProfile(BaseModel):
     )
 
 
+class ResumeValidationResult(BaseModel):
+    """Structured result from the deterministic resume upload validation gate."""
+
+    is_valid: bool
+    status: str = Field(description="valid | unreadable_scanned | not_a_resume")
+    reason: str = ""
+    word_count: int = 0
+    matched_sections: List[str] = Field(default_factory=list)
+    has_contact: bool = False
+    has_profile_link: bool = False
+    jd_markers_found: List[str] = Field(default_factory=list)
+
+
+_RESUME_SECTION_SYNONYMS: Dict[str, set[str]] = {
+    "summary": {
+        "summary",
+        "objective",
+        "career objective",
+        "professional summary",
+        "profile",
+        "about",
+        "about me",
+        "executive summary",
+    },
+    "skills": {
+        "skills",
+        "technical skills",
+        "core competencies",
+        "technologies",
+        "tech stack",
+        "tools and technologies",
+        "tools & technologies",
+        "key skills",
+        "skill set",
+    },
+    "experience": {
+        "experience",
+        "work experience",
+        "professional experience",
+        "employment history",
+        "internships",
+        "internship",
+        "work history",
+        "career history",
+    },
+    "projects": {
+        "projects",
+        "personal projects",
+        "key projects",
+        "academic projects",
+        "selected projects",
+        "technical projects",
+    },
+    "education": {
+        "education",
+        "qualifications",
+        "academic background",
+        "academic qualifications",
+        "educational background",
+        "academic details",
+    },
+}
+
+_JD_MARKERS = (
+    "responsibilities",
+    "requirements",
+    "apply now",
+    "what you will do",
+    "what you'll do",
+    "what we are looking for",
+    "about the role",
+    "job description",
+    "equal opportunity employer",
+    "minimum qualifications",
+    "preferred qualifications",
+    "required qualifications",
+)
+
+_EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,5}\)?[\s.-]?){2,4}\d{3,5}(?!\d)")
+_PROFILE_LINK_RE = re.compile(r"(?:linkedin\.com|github\.com)\b", re.IGNORECASE)
+
+
+def _has_phone_number(text: str) -> bool:
+    for match in _PHONE_RE.finditer(text):
+        digits = re.sub(r"\D", "", match.group(0))
+        if 10 <= len(digits) <= 15:
+            return True
+    return False
+
+
+def validate_resume_text(
+    text: str,
+    *,
+    is_pdf: bool = False,
+    has_pdf_images: bool = False,
+) -> ResumeValidationResult:
+    """Validate deterministically whether extracted document text is a candidate resume.
+
+    Runs prior to any LLM extraction call to reject non-resumes, job descriptions,
+    and distinguish unreadable scanned/image-only PDFs from invalid documents.
+    """
+    stripped = (text or "").strip()
+    words = re.findall(r"\S+", stripped)
+    word_count = len(words)
+
+    if word_count == 0 or (is_pdf and word_count < 20 and (has_pdf_images or word_count < 20)):
+        if is_pdf:
+            return ResumeValidationResult(
+                is_valid=False,
+                status="unreadable_scanned",
+                reason=(
+                    "Could not extract readable text from this PDF (it looks like a scanned or "
+                    "image-only PDF). Please upload a text-based PDF, .txt, .md, or .tex resume."
+                ),
+                word_count=word_count,
+            )
+        return ResumeValidationResult(
+            is_valid=False,
+            status="not_a_resume",
+            reason="Uploaded file has too little text to be a resume.",
+            word_count=word_count,
+        )
+
+    matched_sections: List[str] = []
+    seen_buckets: set[str] = set()
+    for raw_line in stripped.splitlines():
+        line = re.sub(r"(?<=\b\w) (?=\w\b)", "", raw_line.strip())
+        # Strip Markdown/bullet decorations so headings like "## **SKILLS:**" match cleanly
+        cleaned = re.sub(r"^[\s#*\-_•|>]+|[\s#*\-_:]+$", "", line).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if not cleaned or len(cleaned) > 48:
+            continue
+        if len(cleaned.split()) > 5:
+            continue
+        lowered_heading = cleaned.lower()
+        for bucket, synonyms in _RESUME_SECTION_SYNONYMS.items():
+            if lowered_heading in synonyms and bucket not in seen_buckets:
+                seen_buckets.add(bucket)
+                matched_sections.append(bucket)
+                break
+
+    has_email = bool(_EMAIL_RE.search(stripped))
+    has_phone = _has_phone_number(stripped)
+    has_contact = has_email or has_phone
+    has_profile_link = bool(_PROFILE_LINK_RE.search(stripped))
+
+    lowered_text = stripped.lower()
+    jd_markers_found = [
+        marker
+        for marker in _JD_MARKERS
+        if re.search(rf"\b{re.escape(marker)}\b", lowered_text)
+    ]
+
+    if word_count < 150:
+        return ResumeValidationResult(
+            is_valid=False,
+            status="not_a_resume",
+            reason=(
+                f"Document is too short to be a resume ({word_count} words; minimum 150 words required)."
+            ),
+            word_count=word_count,
+            matched_sections=matched_sections,
+            has_contact=has_contact,
+            has_profile_link=has_profile_link,
+            jd_markers_found=jd_markers_found,
+        )
+
+    if word_count > 2500:
+        return ResumeValidationResult(
+            is_valid=False,
+            status="not_a_resume",
+            reason=(
+                f"Document is too long for a resume ({word_count} words; maximum 2500 words allowed)."
+            ),
+            word_count=word_count,
+            matched_sections=matched_sections,
+            has_contact=has_contact,
+            has_profile_link=has_profile_link,
+            jd_markers_found=jd_markers_found,
+        )
+
+    if len(jd_markers_found) >= 2 and len(matched_sections) < 4:
+        return ResumeValidationResult(
+            is_valid=False,
+            status="not_a_resume",
+            reason=(
+                "This document looks like a job description rather than a candidate resume "
+                f"(detected JD phrases: {', '.join(jd_markers_found[:3])})."
+            ),
+            word_count=word_count,
+            matched_sections=matched_sections,
+            has_contact=has_contact,
+            has_profile_link=has_profile_link,
+            jd_markers_found=jd_markers_found,
+        )
+
+    if len(matched_sections) < 3:
+        return ResumeValidationResult(
+            is_valid=False,
+            status="not_a_resume",
+            reason=(
+                "Missing standard resume section headings (found "
+                f"{len(matched_sections)} of 5 sections; need at least 3 of Summary, Skills, "
+                "Experience, Projects, Education)."
+            ),
+            word_count=word_count,
+            matched_sections=matched_sections,
+            has_contact=has_contact,
+            has_profile_link=has_profile_link,
+            jd_markers_found=jd_markers_found,
+        )
+
+    if not has_contact:
+        return ResumeValidationResult(
+            is_valid=False,
+            status="not_a_resume",
+            reason=(
+                "Missing candidate contact details (an email address or phone number is required)."
+            ),
+            word_count=word_count,
+            matched_sections=matched_sections,
+            has_contact=has_contact,
+            has_profile_link=has_profile_link,
+            jd_markers_found=jd_markers_found,
+        )
+
+    return ResumeValidationResult(
+        is_valid=True,
+        status="valid",
+        reason="Valid resume structure detected.",
+        word_count=word_count,
+        matched_sections=matched_sections,
+        has_contact=has_contact,
+        has_profile_link=has_profile_link,
+        jd_markers_found=jd_markers_found,
+    )
+
+
+def pdf_has_embedded_images(file_path: str | Path) -> bool:
+    """Return True if a PDF file contains embedded raster images (useful for scanned PDF detection)."""
+    path = Path(file_path)
+    if path.suffix.lower() != ".pdf" or not path.exists():
+        return False
+    try:
+        import pymupdf
+
+        with pymupdf.open(str(path)) as doc:
+            return any(len(page.get_images()) > 0 for page in doc)
+    except Exception:
+        return False
+
+
 def extract_text_from_file(file_path: str | Path) -> str:
     """Extract plain text or markdown from PDF, LaTeX, or text files."""
     path = Path(file_path)
@@ -78,11 +331,24 @@ def extract_text_from_file(file_path: str | Path) -> str:
 
     elif suffix in (".tex", ".latex"):
         raw_text = path.read_text(encoding="utf-8", errors="replace")
-        text = re.sub(r"%.*$", "", raw_text, flags=re.MULTILINE)
-        text = re.sub(r"\\[a-zA-Z]+(\[[^\]]*\])?(\{[^\}]*\})?", " ", text)
-        text = re.sub(r"[\{\}\$\\_#~^]", " ", text)
-        text = re.sub(r"\s+", " ", text)
-        return text.strip()
+        # Remove unescaped comments while preserving structure
+        text = re.sub(r"(?<!\\)%.*$", "", raw_text, flags=re.MULTILINE)
+        text = text.replace(r"\\", "\n")
+        # Preserve href target (e.g. mailto:email or LinkedIn/GitHub URL) and link label
+        text = re.sub(
+            r"\\href\{([^}]*)\}\{([^}]*)\}",
+            lambda m: f"{m.group(2)} ({m.group(1).replace('mailto:', '')})",
+            text,
+        )
+        # Turn section/subsection commands into standalone heading lines
+        text = re.sub(r"\\(?:sub)*section\*?(?:\[[^\]]*\])?\{([^}]*)\}", r"\n\1\n", text)
+        text = re.sub(r"\\item\b", "\n- ", text)
+        # Drop TeX command names while keeping content inside braces intact
+        text = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", text)
+        text = re.sub(r"[\{\}\$\\~^]", " ", text)
+        text = text.replace(r"\_", "_").replace(r"\&", "&").replace(r"\%", "%").replace(r"\#", "#")
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+        return "\n".join(ln for ln in lines if ln).strip()
 
     else:
         return path.read_text(encoding="utf-8", errors="replace").strip()

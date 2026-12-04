@@ -26,6 +26,10 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(profile),
     }),
+  deleteProfile: () =>
+    request("/api/profile", {
+      method: "DELETE",
+    }),
   uploadResume: (file) => {
     const formData = new FormData();
     formData.append("file", file);

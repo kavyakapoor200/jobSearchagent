@@ -33,6 +33,8 @@ from jobsearchagent.profile_builder import (
     UserProfile,
     extract_profile_with_llm,
     extract_text_from_file,
+    pdf_has_embedded_images,
+    validate_resume_text,
     verify_skills_in_resume,
 )
 
@@ -238,6 +240,7 @@ def create_app(
     *,
     frontend_dist_dir: Optional[Path] = None,
     runtime_manager: Optional[AgentRuntimeManager] = None,
+    require_profile: bool = True,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     manager = runtime_manager or AgentRuntimeManager(
@@ -302,6 +305,18 @@ def create_app(
         await manager.invalidate_agents()
         return {"status": "saved", "profile": profile.model_dump()}
 
+    @app.delete("/api/profile")
+    async def delete_profile() -> Dict[str, Any]:
+        profile_path = _get_profile_path()
+        if profile_path.exists():
+            profile_path.unlink(missing_ok=True)
+        await manager.invalidate_agents()
+        return {
+            "status": "deleted",
+            "exists": False,
+            "profile": UserProfile().model_dump(),
+        }
+
     @app.post("/api/profile/upload")
     async def upload_resume(file: UploadFile = File(...)) -> Dict[str, Any]:
         filename = file.filename or "resume.txt"
@@ -322,10 +337,23 @@ def create_app(
 
         try:
             resume_text = extract_text_from_file(tmp_path)
-            if not resume_text.strip():
-                raise HTTPException(status_code=400, detail="Could not extract text from resume.")
+            is_pdf = suffix == ".pdf"
+            has_images = pdf_has_embedded_images(tmp_path) if is_pdf else False
+            validation = validate_resume_text(
+                resume_text,
+                is_pdf=is_pdf,
+                has_pdf_images=has_images,
+            )
+            if not validation.is_valid:
+                raise HTTPException(status_code=400, detail=validation.reason)
+
             profile = extract_profile_with_llm(resume_text)
             verified_skills, rejected_skills = verify_skills_in_resume(profile.skills, resume_text)
+            if not verified_skills:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No verifiable technical or domain skills matched the uploaded file. Please upload a valid resume.",
+                )
             profile.skills = verified_skills
 
             profile_path = _get_profile_path()
@@ -337,6 +365,7 @@ def create_app(
                 "profile": profile.model_dump(),
                 "rejected_unverified_skills": rejected_skills,
                 "extracted_chars": len(resume_text),
+                "validation": validation.model_dump(),
             }
         except HTTPException:
             raise
@@ -378,6 +407,11 @@ def create_app(
 
     @app.post("/api/agent/run")
     async def run_agent_endpoint(payload: AgentRunRequest) -> Dict[str, Any]:
+        if require_profile and not _get_profile_path().exists():
+            raise HTTPException(
+                status_code=400,
+                detail="Upload your resume first.",
+            )
         try:
             agent, lock = await manager.get_agent(
                 require_save_approval=payload.require_save_approval,
