@@ -33,12 +33,13 @@ jobs:
         run: |
           uv run pytest \
             tests/test_api.py \
+            tests/test_auth.py \
             tests/test_mcp_transport.py \
             tests/test_observability.py \
             tests/test_runguard.py \
             tests/test_profile_builder.py \
             tests/test_agent_evals.py \
-            -k "test_api or test_mcp_transport or test_observability or test_runguard or test_profile_builder or test_step_efficiency_deterministic" \
+            -k "test_api or test_auth or test_mcp_transport or test_observability or test_runguard or test_profile_builder or test_step_efficiency_deterministic" \
             -v -W ignore
 
       - name: Set up Node.js 20

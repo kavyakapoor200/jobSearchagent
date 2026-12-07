@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import { Bot, Briefcase, Cpu, User } from "lucide-react";
+import { Bot, Briefcase, Cpu, Loader2, LogOut, User } from "lucide-react";
 import { api } from "./api";
 import AgentWorkspace from "./components/AgentWorkspace";
+import AuthView from "./components/AuthView";
 import SavedJobsView from "./components/SavedJobsView";
 import ProfileView from "./components/ProfileView";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("agent");
+  const [auth, setAuth] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
   const [health, setHealth] = useState(null);
   const [profile, setProfile] = useState(null);
   const [profileExists, setProfileExists] = useState(false);
@@ -35,11 +38,59 @@ export default function App() {
     }
   }, []);
 
+  const refreshAuth = useCallback(async () => {
+    try {
+      const me = await api.getAuthMe();
+      setAuth(me);
+      return me;
+    } catch {
+      setAuth({ authenticated: false, require_auth: true });
+      return null;
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     api.getHealth().then(setHealth).catch(() => {});
-    refreshProfile();
-    refreshJobs();
-  }, [refreshProfile, refreshJobs]);
+    refreshAuth().then((me) => {
+      if (me?.authenticated || me?.require_auth === false) {
+        refreshProfile();
+        refreshJobs();
+      }
+    });
+  }, [refreshAuth, refreshProfile, refreshJobs]);
+
+  const handleAuthenticated = async (authPayload) => {
+    setAuth(authPayload);
+    setActiveTab("agent");
+    await Promise.all([refreshProfile(), refreshJobs()]);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // clear UI session regardless
+    }
+    setAuth({ authenticated: false, require_auth: true, mode: null, user: null, guest: null });
+    setProfile(null);
+    setProfileExists(false);
+    setJobsData({ total: 0, average_score: 0, jobs: [] });
+    setActiveTab("agent");
+  };
+
+  if (authLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-slate-400">
+        <Loader2 className="h-6 w-6 animate-spin text-indigo-400" />
+      </div>
+    );
+  }
+
+  if (auth?.require_auth !== false && !auth?.authenticated) {
+    return <AuthView onAuthenticated={handleAuthenticated} />;
+  }
 
   const tabs = [
     { id: "agent", label: "Agent Workspace", icon: Bot },
@@ -70,7 +121,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Live Telemetry Pills */}
+          {/* Live Telemetry & Session Pills */}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {health && (
               <>
@@ -89,6 +140,33 @@ export default function App() {
                 <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-emerald-300">
                   MCP: {health.firecrawl_transport}
                 </span>
+              </>
+            )}
+
+            {auth?.authenticated && (
+              <>
+                {auth.mode === "guest" ? (
+                  <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-amber-200">
+                    Guest Demo •{" "}
+                    {auth.guest?.has_active_hitl
+                      ? "HITL Paused"
+                      : (auth.guest?.runs_used ?? 0) >= (auth.guest?.runs_limit ?? 1)
+                      ? "Demo Used"
+                      : "1 Run Left"}
+                  </span>
+                ) : (
+                  <span className="rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1 text-indigo-200">
+                    {auth.user?.name || auth.user?.email}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-300 transition hover:border-slate-500 hover:text-white"
+                >
+                  <LogOut className="h-3 w-3" />
+                  {auth.mode === "guest" ? "Sign In" : "Logout"}
+                </button>
               </>
             )}
           </div>
@@ -125,6 +203,11 @@ export default function App() {
             onJobsUpdated={refreshJobs}
             profileExists={profileExists}
             onGoToProfile={() => setActiveTab("profile")}
+            authState={auth}
+            onGuestUpdated={(guestState) =>
+              setAuth((prev) => (prev ? { ...prev, guest: guestState } : prev))
+            }
+            onSwitchToAuth={handleLogout}
           />
         )}
         {activeTab === "jobs" && (

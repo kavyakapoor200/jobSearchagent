@@ -25,6 +25,9 @@ export default function AgentWorkspace({
   onJobsUpdated,
   profileExists = true,
   onGoToProfile,
+  authState = null,
+  onGuestUpdated,
+  onSwitchToAuth,
 }) {
   const [question, setQuestion] = useState(PRESET_PROMPTS[0]);
   const [targetJobs, setTargetJobs] = useState("");
@@ -34,9 +37,20 @@ export default function AgentWorkspace({
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
 
+  const isGuest = authState?.mode === "guest";
+  const guestExhausted =
+    isGuest &&
+    (authState?.guest?.runs_used ?? 0) >= (authState?.guest?.runs_limit ?? 1) &&
+    !result?.interrupted &&
+    !authState?.guest?.has_active_hitl;
+
   const handleRun = async (e) => {
     e.preventDefault();
     if (!question.trim()) return;
+    if (guestExhausted) {
+      setError("Demo run complete — create an account or sign in to continue.");
+      return;
+    }
     if (!profileExists) {
       setError("Upload your resume first.");
       return;
@@ -55,6 +69,7 @@ export default function AgentWorkspace({
       }
       const res = await api.runAgent(payload);
       setResult(res);
+      if (res.guest && onGuestUpdated) onGuestUpdated(res.guest);
       if (onJobsUpdated) onJobsUpdated();
     } catch (err) {
       setError(err.message || "Agent execution failed.");
@@ -73,6 +88,7 @@ export default function AgentWorkspace({
         approved,
       });
       setResult(res);
+      if (res.guest && onGuestUpdated) onGuestUpdated(res.guest);
       if (onJobsUpdated) onJobsUpdated();
     } catch (err) {
       setError(err.message || "Failed to resume paused execution.");
@@ -83,7 +99,27 @@ export default function AgentWorkspace({
 
   return (
     <div className="space-y-6">
-      {!profileExists && (
+      {guestExhausted && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-4 py-3 text-sm text-indigo-100">
+          <div className="flex items-center gap-2.5">
+            <Sparkles className="h-4 w-4 shrink-0 text-indigo-400" />
+            <span>
+              Demo run complete — create an account or sign in to save your profile, shortlist jobs, and keep searching.
+            </span>
+          </div>
+          {onSwitchToAuth && (
+            <button
+              type="button"
+              onClick={onSwitchToAuth}
+              className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
+            >
+              Sign Up / Sign In →
+            </button>
+          )}
+        </div>
+      )}
+
+      {!guestExhausted && !profileExists && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
           <div className="flex items-center gap-2.5">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
@@ -169,7 +205,7 @@ export default function AgentWorkspace({
 
           <button
             type="submit"
-            disabled={loading || resuming || !question.trim()}
+            disabled={loading || resuming || guestExhausted || !question.trim()}
             className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-indigo-600/20 transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {loading ? (

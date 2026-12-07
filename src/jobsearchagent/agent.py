@@ -45,17 +45,20 @@ load_dotenv()
 PROFILE_PATH = Path(__file__).resolve().parents[2] / "profile.json"
 
 
-def load_user_profile() -> Dict[str, Any]:
-    """Load profile.json from JOB_PROFILE_PATH env var or default PROFILE_PATH."""
-    path = Path(os.getenv("JOB_PROFILE_PATH", str(PROFILE_PATH)))
+def load_user_profile(profile_path: Optional[Path | str] = None) -> Dict[str, Any]:
+    """Load profile.json from explicit profile_path, JOB_PROFILE_PATH env var, or default PROFILE_PATH."""
+    path = Path(profile_path) if profile_path is not None else Path(os.getenv("JOB_PROFILE_PATH", str(PROFILE_PATH)))
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     return {}
 
 
-def build_system_prompt(profile: Optional[Dict[str, Any]] = None) -> str:
+def build_system_prompt(
+    profile: Optional[Dict[str, Any]] = None,
+    profile_path: Optional[Path | str] = None,
+) -> str:
     """Build the agent system prompt adhering strictly to Spec Section 5.2 & 5.4."""
-    profile_data = profile or load_user_profile()
+    profile_data = profile or load_user_profile(profile_path=profile_path)
 
     target_roles = profile_data.get("target_roles", ["AI Engineer", "LLM Engineer"])
     skills = profile_data.get("skills", [])
@@ -109,9 +112,12 @@ def build_system_prompt(profile: Optional[Dict[str, Any]] = None) -> str:
     return prompt
 
 
-def build_phase2_system_prompt(profile: Optional[Dict[str, Any]] = None) -> str:
+def build_phase2_system_prompt(
+    profile: Optional[Dict[str, Any]] = None,
+    profile_path: Optional[Path | str] = None,
+) -> str:
     """Build the search and read only system prompt for Phase 2."""
-    profile_data = profile or load_user_profile()
+    profile_data = profile or load_user_profile(profile_path=profile_path)
 
     target_roles = profile_data.get("target_roles", ["AI Engineer", "LLM Engineer"])
     skills = profile_data.get("skills", [])
@@ -440,6 +446,7 @@ class JobSearchAgent:
         tools: Optional[List[BaseTool]] = None,
         system_prompt: Optional[str] = None,
         csv_path: Optional[Path | str] = None,
+        profile_path: Optional[Path | str] = None,
         include_csv_tools: bool = True,
         max_iterations: Optional[int] = None,
         target_jobs: int = 1,
@@ -479,12 +486,13 @@ class JobSearchAgent:
         self.explicit_max_iterations = max_iterations
         self.max_iterations = max_iterations or self.runguard.max_steps
 
+        self.profile_path: Optional[Path] = Path(profile_path) if profile_path is not None else None
         if system_prompt:
             self.system_prompt = system_prompt
         elif include_csv_tools:
-            self.system_prompt = build_system_prompt()
+            self.system_prompt = build_system_prompt(profile_path=self.profile_path)
         else:
-            self.system_prompt = build_phase2_system_prompt()
+            self.system_prompt = build_phase2_system_prompt(profile_path=self.profile_path)
         self.csv_path = csv_path
         self._graph = None
 

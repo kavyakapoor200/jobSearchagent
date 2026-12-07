@@ -24,7 +24,7 @@ def test_health_and_spa_serving(monkeypatch, tmp_path):
     monkeypatch.setenv("JOB_PROFILE_PATH", str(tmp_path / "profile.json"))
     monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-test-123")
 
-    app = create_app(frontend_dist_dir=dist_dir)
+    app = create_app(frontend_dist_dir=dist_dir, require_auth=False)
     client = TestClient(app)
 
     res = client.get("/api/health")
@@ -77,7 +77,7 @@ def test_profile_get_update_delete_and_upload(monkeypatch, tmp_path):
     profile_path = tmp_path / "profile.json"
     monkeypatch.setenv("JOB_PROFILE_PATH", str(profile_path))
 
-    app = create_app(frontend_dist_dir=tmp_path / "missing_dist")
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", require_auth=False)
     client = TestClient(app)
 
     # Initial empty state
@@ -147,7 +147,7 @@ def test_profile_upload_rejects_non_resume_without_overwriting(monkeypatch, tmp_
 
     monkeypatch.setattr("jobsearchagent.api.extract_profile_with_llm", fail_if_called)
 
-    app = create_app(frontend_dist_dir=tmp_path / "missing_dist")
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", require_auth=False)
     client = TestClient(app)
 
     bad_res = client.post(
@@ -162,7 +162,7 @@ def test_profile_upload_rejects_non_resume_without_overwriting(monkeypatch, tmp_
 def test_agent_run_requires_uploaded_profile(monkeypatch, tmp_path):
     """Running the agent without an existing profile.json returns 400 'Upload your resume first.'."""
     monkeypatch.setenv("JOB_PROFILE_PATH", str(tmp_path / "missing_profile.json"))
-    app = create_app(frontend_dist_dir=tmp_path / "missing_dist")
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", require_auth=False)
     client = TestClient(app)
 
     res = client.post("/api/agent/run", json={"question": "Find AI jobs"})
@@ -187,7 +187,7 @@ def test_jobs_list_and_export(monkeypatch, tmp_path):
         reason="Strong fit",
     )
 
-    app = create_app(frontend_dist_dir=tmp_path / "missing_dist")
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", require_auth=False)
     client = TestClient(app)
 
     res = client.get("/api/jobs")
@@ -240,7 +240,7 @@ def test_agent_run_and_hitl_resume(monkeypatch, tmp_path):
     manager._agents[(True, True)] = mock_agent
     manager._locks[(True, True)] = asyncio.Lock()
 
-    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", runtime_manager=manager)
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", runtime_manager=manager, require_auth=False)
     client = TestClient(app)
 
     run_res = client.post(
@@ -274,7 +274,7 @@ def test_profile_update_invalidates_cached_agents_and_uses_env_path(monkeypatch,
     manager._agents[(False, True)] = fake_agent
     manager._locks[(False, True)] = asyncio.Lock()
 
-    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", runtime_manager=manager)
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", runtime_manager=manager, require_auth=False)
     client = TestClient(app)
 
     put_res = client.put(
@@ -354,7 +354,10 @@ async def test_sqlite_hitl_persists_across_manager_restart(tmp_path):
     # Boot 2: Fresh manager & fresh SQLite connection (simulating container redeploy)
     mgr2 = AgentRuntimeManager(csv_path=tmp_path / "jobs.csv", checkpoint_path=ckpt_path)
     meta = mgr2._load_thread_metadata("persist-thread-1")
-    assert meta == (True, True, 1)
+    assert meta is not None
+    assert meta["require_save_approval"] is True
+    assert meta["include_csv_tools"] is True
+    assert meta["requested_jobs"] == 1
 
     async with aiosqlite.connect(str(ckpt_path)) as conn2:
         saver2 = AsyncSqliteSaver(conn2)

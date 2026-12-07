@@ -1,7 +1,10 @@
 const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
 
 async function request(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, options);
+  const res = await fetch(`${API_BASE}${path}`, {
+    credentials: "include",
+    ...options,
+  });
   const contentType = res.headers.get("content-type") || "";
   const data = contentType.includes("application/json")
     ? await res.json()
@@ -19,6 +22,27 @@ async function request(path, options = {}) {
 
 export const api = {
   getHealth: () => request("/api/health"),
+  getAuthMe: () => request("/api/auth/me"),
+  register: (payload) =>
+    request("/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  login: (payload) =>
+    request("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  startGuest: () =>
+    request("/api/auth/guest", {
+      method: "POST",
+    }),
+  logout: () =>
+    request("/api/auth/logout", {
+      method: "POST",
+    }),
   getProfile: () => request("/api/profile"),
   updateProfile: (profile) =>
     request("/api/profile", {
