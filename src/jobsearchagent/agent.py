@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
+import groq
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_groq import ChatGroq
@@ -465,7 +466,7 @@ def _compact_tool_text(content: str, *, max_chars: int = 550) -> str:
         low = line.lower()
         is_key_line = (
             line.startswith("#")
-            or line.startswith(("1.", "2.", "3.", "4.", "5."))
+            or line.startswith(("1.", "2.", "3.", "4.", "5.", "6."))
             or "url:" in low
             or "http://" in low
             or "https://" in low
@@ -661,6 +662,10 @@ class JobSearchAgent:
             groq_api_key=os.getenv("GROQ_API_KEY"),
             max_retries=3,
         )
+        llm_with_tools = llm.bind_tools(self.tools).with_retry(
+            retry_if_exception_type=(groq.BadRequestError,),
+            stop_after_attempt=3,
+        )
 
         prompt_ref = self.system_prompt
 
@@ -672,7 +677,7 @@ class JobSearchAgent:
             return {"llm_input_messages": llm_messages}
 
         self._graph = create_react_agent(
-            model=llm,
+            model=llm_with_tools,
             tools=self.tools,
             prompt=self.system_prompt,
             pre_model_hook=_pre_model_hook,

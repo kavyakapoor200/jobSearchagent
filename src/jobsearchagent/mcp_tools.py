@@ -47,8 +47,8 @@ class FirecrawlScrapeInput(BaseModel):
 class JobsSearchInput(BaseModel):
     """Input for searching job postings."""
     query: str = Field(description="Job title or search keywords (e.g. 'AI Engineer', 'Python').")
-    location: Optional[str] = Field(default="Remote", description="City or country, or 'Remote'.")
-    remote: Optional[bool] = Field(default=None, description="Set True for remote jobs only.")
+    location: str = Field(default="Remote", description="City or country, or 'Remote'.")
+    remote: bool = Field(default=False, description="Set true for remote jobs only, false otherwise.")
 
 
 class FirecrawlSearchInput(BaseModel):
@@ -140,14 +140,15 @@ def normalize_tool_output(tool_name: str, raw_str: str) -> str:
         if isinstance(data, dict):
             items = data.get("results") or data.get("data") or data.get("web") or []
             if isinstance(items, list) and items:
-                lines = [f"Found {len(items[:3])} relevant results:"]
-                for i, it in enumerate(items[:3], 1):
+                top_items = items[:6]
+                lines = [f"Found {len(top_items)} relevant results:"]
+                for i, it in enumerate(top_items, 1):
                     title = it.get("title") or it.get("name") or "Unknown Title"
                     company = it.get("company") or it.get("employer") or ""
                     company_str = f" at {company}" if company else ""
                     location = it.get("location") or "Location not specified"
                     url = it.get("url") or ""
-                    desc = (it.get("description") or it.get("snippet") or "")[:180].replace("\n", " ")
+                    desc = (it.get("description") or it.get("snippet") or "")[:120].replace("\n", " ")
                     lines.append(f"{i}. {title}{company_str} ({location})\n   URL: {url}\n   Summary: {desc}...")
                 return "\n".join(lines)
             elif "markdown" in data and data["markdown"]:

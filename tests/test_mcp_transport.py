@@ -88,3 +88,33 @@ def test_normalize_tool_output_firecrawl_scrape_omits_raw_jd_tail(monkeypatch):
     assert "- **Role Summary:** Build production agentic workflows." in output
     assert "## Job Description & Requirements:" not in output
     assert "RAW_JD_FILLER_LINE" not in output
+
+
+def test_normalize_tool_output_search_returns_top_six_with_compact_summaries():
+    """Verify JSON search results include up to 6 compact items and remote is strict bool."""
+    import json
+
+    schema = mcp_tools.JobsSearchInput.model_json_schema()
+    assert schema["properties"]["remote"]["type"] == "boolean"
+
+    long_desc = "X" * 250
+    payload = json.dumps(
+        {
+            "results": [
+                {
+                    "title": f"AI Engineer {i}",
+                    "company": f"Corp{i}",
+                    "location": "Remote",
+                    "url": f"https://jobs.example.com/{i}",
+                    "description": long_desc,
+                }
+                for i in range(1, 9)
+            ]
+        }
+    )
+
+    output = mcp_tools.normalize_tool_output("jobs_search", payload)
+    assert "Found 6 relevant results:" in output
+    assert "6. AI Engineer 6 at Corp6" in output
+    assert "7. AI Engineer 7" not in output
+    assert ("X" * 121) not in output
