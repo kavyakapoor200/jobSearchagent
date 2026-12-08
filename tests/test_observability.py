@@ -138,7 +138,7 @@ def test_agent_build_run_config_includes_langfuse_callback_when_configured(monke
     assert handler is mock_handler
     assert config["callbacks"] == [mock_handler]
     assert config["configurable"]["thread_id"] == "thread-555"
-    assert config["recursion_limit"] == 24
+    assert config["recursion_limit"] == 38
     assert config["metadata"]["langfuse_session_id"] == "thread-555"
     assert config["metadata"]["langfuse_user_id"] == "kavya-test"
     assert config["metadata"]["capped_jobs"] == 5

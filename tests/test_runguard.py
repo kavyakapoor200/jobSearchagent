@@ -289,3 +289,12 @@ def test_compact_messages_for_groq_preserves_recent_and_urls():
     assert "https://zenith.io/jobs/ml-platform" in compacted[4].content
     assert compacted[6].content == recent_tool_1
     assert compacted[8].content == recent_tool_2
+
+
+def test_build_run_config_accounts_for_pre_model_hook_steps():
+    """Verify recursion_limit scales by 3x + 2 so pre_model_hook doesn't cut turns short."""
+    from jobsearchagent.agent import JobSearchAgent
+
+    agent = JobSearchAgent(enable_langfuse=False)
+    config, _ = agent._build_run_config(active_thread_id="t-1", steps_budget=12)
+    assert config["recursion_limit"] == 38

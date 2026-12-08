@@ -700,7 +700,8 @@ class JobSearchAgent:
             "configurable": {"thread_id": active_thread_id},
         }
         if steps_budget is not None:
-            config["recursion_limit"] = steps_budget * 2
+            # create_react_agent with pre_model_hook runs 3 graph steps per turn (hook -> agent -> tools)
+            config["recursion_limit"] = steps_budget * 3 + 2
 
         handler = self._get_langfuse_handler()
         if handler is not None:
