@@ -196,9 +196,9 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
+      {/* Main Content — keep tab views mounted so in-memory run results persist across tab switches, clearing only on browser refresh/close */}
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
-        {activeTab === "agent" && (
+        <div className={activeTab === "agent" ? "" : "hidden"}>
           <AgentWorkspace
             onJobsUpdated={refreshJobs}
             profileExists={profileExists}
@@ -209,15 +209,15 @@ export default function App() {
             }
             onSwitchToAuth={handleLogout}
           />
-        )}
-        {activeTab === "jobs" && (
+        </div>
+        <div className={activeTab === "jobs" ? "" : "hidden"}>
           <SavedJobsView
             jobsData={jobsData}
             loading={loadingJobs}
             onRefresh={refreshJobs}
           />
-        )}
-        {activeTab === "profile" && (
+        </div>
+        <div className={activeTab === "profile" ? "" : "hidden"}>
           <ProfileView
             profileData={profile}
             profileExists={profileExists}
@@ -231,7 +231,7 @@ export default function App() {
               setProfileExists(false);
             }}
           />
-        )}
+        </div>
       </main>
     </div>
   );
