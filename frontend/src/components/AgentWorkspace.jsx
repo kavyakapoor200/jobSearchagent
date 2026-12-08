@@ -299,14 +299,17 @@ export default function AgentWorkspace({
               <span>Auto-save matches (≥ 60%)</span>
             </label>
 
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+            <label
+              title="Pause and ask for your confirmation before adding qualifying roles to Saved Jobs"
+              className="flex cursor-pointer items-center gap-2 text-xs text-slate-300"
+            >
               <input
                 type="checkbox"
                 checked={requireSaveApproval}
                 onChange={(e) => setRequireSaveApproval(e.target.checked)}
                 className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-indigo-500 focus:ring-indigo-500"
               />
-              <span>Require HITL approval before saving</span>
+              <span>Ask me before saving jobs</span>
             </label>
 
             <div className="flex items-center gap-2 text-xs text-slate-300">
