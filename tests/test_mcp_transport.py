@@ -58,3 +58,33 @@ async def test_load_mcp_agent_tools_offline_stubs_when_no_key_and_no_npx(monkeyp
         fixtures_dir=tmp_path / "fixtures",
     )
     assert {t.name for t in tools} == {"firecrawl_scrape", "firecrawl_search", "jobs_search"}
+
+
+def test_normalize_tool_output_firecrawl_scrape_omits_raw_jd_tail(monkeypatch):
+    """Verify Stage 2 firecrawl_scrape returns structured fields without raw JD tail bloat."""
+    monkeypatch.setattr(
+        mcp_tools,
+        "extract_job_details_llm",
+        lambda _text: mcp_tools.ParsedJobDetails(
+            title="Senior AI Engineer",
+            company="Acme AI",
+            location="Remote",
+            experience_years=3.0,
+            experience_level="Mid-Senior",
+            required_skills=["Python", "LangGraph", "RAG"],
+            summary="Build production agentic workflows.",
+        ),
+    )
+
+    raw_payload = (
+        "Senior AI Engineer at Acme AI\n"
+        + ("RAW_JD_FILLER_LINE about generic benefits and legal boilerplate.\n" * 40)
+    )
+    output = mcp_tools.normalize_tool_output("firecrawl_scrape", raw_payload)
+
+    assert "# **Job Specification: Senior AI Engineer**" in output
+    assert "- **Company:** Acme AI" in output
+    assert "- **Required Technical Skills:** Python, LangGraph, RAG" in output
+    assert "- **Role Summary:** Build production agentic workflows." in output
+    assert "## Job Description & Requirements:" not in output
+    assert "RAW_JD_FILLER_LINE" not in output

@@ -187,9 +187,6 @@ def normalize_tool_output(tool_name: str, raw_str: str) -> str:
                 f"- **Experience Required:** {exp_str}",
                 f"- **Required Technical Skills:** {skills_str}",
                 f"- **Role Summary:** {parsed.summary}",
-                "\n---",
-                "## Job Description & Requirements:",
-                clean_text[:2500],
             ]
             return "\n".join(spec_lines)
 

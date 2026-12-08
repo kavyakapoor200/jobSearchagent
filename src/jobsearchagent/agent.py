@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.memory import MemorySaver
@@ -437,6 +437,128 @@ class RunGuard:
 DuplicateCallBlocker = RunGuard
 
 
+# Default single-request input budget so (input + max_tokens=2048) stays under Groq's 8,000 TPM ceiling.
+DEFAULT_MAX_INPUT_TOKENS = 4800
+DEFAULT_LLM_MAX_TOKENS = 2048
+
+
+def _estimate_messages_tokens(messages: List[BaseMessage], system_prompt: str = "") -> int:
+    """Conservatively estimate prompt tokens (~3 chars/token + 500 tool schema buffer)."""
+    msg_chars = sum(
+        len(str(getattr(m, "content", ""))) + len(json.dumps(getattr(m, "tool_calls", []) or [], default=str))
+        for m in messages
+    )
+    return (msg_chars + len(system_prompt)) // 3 + 500
+
+
+def _compact_tool_text(content: str, *, max_chars: int = 550) -> str:
+    """Shrink an older ToolMessage while preserving Title, Company, Location, Skills, and URL lines."""
+    text = (content or "").strip()
+    if len(text) <= max_chars:
+        return text
+
+    preserved: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        is_key_line = (
+            line.startswith("#")
+            or line.startswith(("1.", "2.", "3.", "4.", "5."))
+            or "url:" in low
+            or "http://" in low
+            or "https://" in low
+            or any(
+                tag in low
+                for tag in (
+                    "- **company",
+                    "- **location",
+                    "- **experience",
+                    "- **required technical skills",
+                    "found ",
+                    "saved ",
+                )
+            )
+        )
+        if is_key_line:
+            preserved.append(line)
+
+    if preserved:
+        summary = "\n".join(preserved)
+        if len(summary) > max_chars:
+            summary = summary[: max_chars - 3].rstrip() + "..."
+    else:
+        summary = text[: max_chars - 3].rstrip() + "..."
+
+    return f"[Compacted earlier tool output — key references preserved]:\n{summary}"
+
+
+def compact_messages_for_groq(
+    messages: List[BaseMessage],
+    *,
+    system_prompt: str = "",
+    max_input_tokens: int = DEFAULT_MAX_INPUT_TOKENS,
+    keep_recent_tool_messages: int = 2,
+) -> List[BaseMessage]:
+    """Keep normal runs 100% intact; compact older ToolMessages only when context exceeds max_input_tokens."""
+    msg_list = list(messages)
+    if _estimate_messages_tokens(msg_list, system_prompt=system_prompt) <= max_input_tokens:
+        return msg_list
+
+    tool_indices = [idx for idx, m in enumerate(msg_list) if isinstance(m, ToolMessage)]
+    protected_indices = set(tool_indices[-keep_recent_tool_messages:]) if keep_recent_tool_messages > 0 else set()
+
+    compacted: List[BaseMessage] = []
+    for idx, msg in enumerate(msg_list):
+        if isinstance(msg, ToolMessage) and idx not in protected_indices:
+            new_content = _compact_tool_text(str(msg.content), max_chars=550)
+            compacted.append(
+                ToolMessage(
+                    content=new_content,
+                    tool_call_id=msg.tool_call_id,
+                    name=msg.name,
+                    id=msg.id,
+                    status=getattr(msg, "status", "success"),
+                )
+            )
+        else:
+            compacted.append(msg)
+
+    if _estimate_messages_tokens(compacted, system_prompt=system_prompt) <= max_input_tokens:
+        return compacted
+
+    # Emergency pass: tighten non-latest protected ToolMessages if an unparsed fallback scrape is huge.
+    latest_tool_idx = tool_indices[-1] if tool_indices else -1
+    char_budget = max(800, (max_input_tokens - 1200) * 3)
+    tightened: List[BaseMessage] = []
+    for idx, msg in enumerate(compacted):
+        if isinstance(msg, ToolMessage) and idx != latest_tool_idx:
+            tight_content = _compact_tool_text(str(msg.content), max_chars=300)
+            tightened.append(
+                ToolMessage(
+                    content=tight_content,
+                    tool_call_id=msg.tool_call_id,
+                    name=msg.name,
+                    id=msg.id,
+                    status=getattr(msg, "status", "success"),
+                )
+            )
+        elif isinstance(msg, ToolMessage) and idx == latest_tool_idx and len(str(msg.content)) > char_budget:
+            tightened.append(
+                ToolMessage(
+                    content=str(msg.content)[:char_budget].rstrip() + "\n...[trimmed to stay under Groq 8k TPM]",
+                    tool_call_id=msg.tool_call_id,
+                    name=msg.name,
+                    id=msg.id,
+                    status=getattr(msg, "status", "success"),
+                )
+            )
+        else:
+            tightened.append(msg)
+    return tightened
+
+
 class JobSearchAgent:
     """LangGraph agent equipped with Firecrawl MCP, JobStore MCP, Checkpointer, and Native HITL."""
 
@@ -535,14 +657,25 @@ class JobSearchAgent:
         llm = ChatGroq(
             model=self.model_name,
             temperature=0.0,
+            max_tokens=DEFAULT_LLM_MAX_TOKENS,
             groq_api_key=os.getenv("GROQ_API_KEY"),
             max_retries=3,
         )
+
+        prompt_ref = self.system_prompt
+
+        def _pre_model_hook(state: Dict[str, Any]) -> Dict[str, Any]:
+            llm_messages = compact_messages_for_groq(
+                state.get("messages", []),
+                system_prompt=prompt_ref,
+            )
+            return {"llm_input_messages": llm_messages}
 
         self._graph = create_react_agent(
             model=llm,
             tools=self.tools,
             prompt=self.system_prompt,
+            pre_model_hook=_pre_model_hook,
             checkpointer=self.checkpointer,
         )
 

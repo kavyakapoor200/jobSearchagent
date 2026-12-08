@@ -228,3 +228,64 @@ async def test_runguard_langgraph_native_interrupt_rejection():
     output2 = await graph.ainvoke(Command(resume={"approved": False}), config=config)
     assert len(saved_jobs) == 0  # Rejected, not saved
     assert "Save aborted by user" in output2["result"]
+
+
+def test_compact_messages_for_groq_preserves_recent_and_urls():
+    """Verify pre_model_hook compaction keeps small runs untouched and preserves key fields on large runs."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from jobsearchagent.agent import compact_messages_for_groq
+
+    # 1. Small history (<= 4800 estimated tokens) stays untouched
+    small_msgs = [
+        HumanMessage(content="Find remote AI jobs"),
+        AIMessage(content="", tool_calls=[{"id": "c1", "name": "jobs_search", "args": {}}]),
+        ToolMessage(content="Title: AI Engineer | https://example.com/1", tool_call_id="c1"),
+    ]
+    assert compact_messages_for_groq(small_msgs, system_prompt="short prompt") == small_msgs
+
+    # 2. Oversized history (> 4800 tokens) compacts older ToolMessages while preserving recent 2 + URLs/IDs
+    filler = "Detailed boilerplate text about company perks and culture. " * 140
+    old_tool_1 = (
+        "# **Job Specification: Founding AI Engineer**\n"
+        "- **Company:** NovaLabs\n"
+        "- **URL:** https://novalabs.ai/careers/ai-eng\n"
+        + filler
+    )
+    old_tool_2 = (
+        "Result 1: ML Platform Engineer at Zenith\n"
+        "URL: https://zenith.io/jobs/ml-platform\n"
+        + filler
+    )
+    recent_tool_1 = "Recent tool output 1: compact summary for role A " + ("details " * 40)
+    recent_tool_2 = "Recent tool output 2: https://latest.dev/role " + ("details " * 40)
+
+    large_msgs = [
+        HumanMessage(content="Find me top 3 AI Engineer roles"),
+        AIMessage(content="", tool_calls=[{"id": "c1", "name": "firecrawl_scrape", "args": {}}]),
+        ToolMessage(content=old_tool_1, tool_call_id="c1"),
+        AIMessage(content="", tool_calls=[{"id": "c2", "name": "jobs_search", "args": {}}]),
+        ToolMessage(content=old_tool_2, tool_call_id="c2"),
+        AIMessage(content="", tool_calls=[{"id": "c3", "name": "firecrawl_scrape", "args": {}}]),
+        ToolMessage(content=recent_tool_1, tool_call_id="c3"),
+        AIMessage(content="", tool_calls=[{"id": "c4", "name": "firecrawl_scrape", "args": {}}]),
+        ToolMessage(content=recent_tool_2, tool_call_id="c4"),
+    ]
+
+    compacted = compact_messages_for_groq(
+        large_msgs,
+        system_prompt="System instructions",
+        max_input_tokens=4800,
+        keep_recent_tool_messages=2,
+    )
+
+    assert len(compacted) == len(large_msgs)
+    assert compacted[0].content == "Find me top 3 AI Engineer roles"
+    assert compacted[2].tool_call_id == "c1"
+    assert compacted[4].tool_call_id == "c2"
+    assert len(compacted[2].content) < len(old_tool_1)
+    assert len(compacted[4].content) < len(old_tool_2)
+    assert "Founding AI Engineer" in compacted[2].content
+    assert "https://novalabs.ai/careers/ai-eng" in compacted[2].content
+    assert "https://zenith.io/jobs/ml-platform" in compacted[4].content
+    assert compacted[6].content == recent_tool_1
+    assert compacted[8].content == recent_tool_2
