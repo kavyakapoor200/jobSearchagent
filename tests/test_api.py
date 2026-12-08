@@ -371,3 +371,36 @@ async def test_sqlite_hitl_persists_across_manager_restart(tmp_path):
         )
         assert len(saved) == 1
         assert "Saved AI Eng at Plansom" in out2["result"]
+
+
+def test_manual_save_job_endpoint_and_duplicate_skip(monkeypatch, tmp_path):
+    """Verify POST /api/jobs saves user-selected jobs (even < 60%) and skips duplicates."""
+    csv_path = tmp_path / "manual_jobs.csv"
+    monkeypatch.setenv("JOB_CSV_PATH", str(csv_path))
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", require_auth=False)
+    client = TestClient(app)
+
+    payload = {
+        "url": "https://caliberfocus.com/jobs/ai-engineer",
+        "title": "Junior AI Engineer",
+        "company": "CaliberFocus",
+        "location": "Chennai",
+        "match_score": 58,
+        "matched_skills": ["Python", "Docker", "AWS"],
+        "missing_skills": ["ChromaDB"],
+        "reason": "Strong core Python and cloud fundamentals.",
+    }
+
+    res1 = client.post("/api/jobs", json=payload)
+    assert res1.status_code == 200
+    assert res1.json()["status"] == "saved"
+
+    res_list = client.get("/api/jobs")
+    assert res_list.status_code == 200
+    assert res_list.json()["total"] == 1
+    assert res_list.json()["jobs"][0]["title"] == "Junior AI Engineer"
+
+    res2 = client.post("/api/jobs", json=payload)
+    assert res2.status_code == 200
+    assert res2.json()["status"] == "skipped"

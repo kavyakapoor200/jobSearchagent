@@ -108,7 +108,19 @@ def build_system_prompt(
         "   - NEVER call `firecrawl_scrape` on the same URL more than once in a run.\n"
         "   - Be concise and targeted. Fulfill the user request with minimal tool calls.\n\n"
         "5. SCOPE RESTRICTION:\n"
-        "   - For any requests outside job search (stories, weather, general questions, creative writing), politely say you only help with job search, write no content, and call no tools."
+        "   - For any requests outside job search (stories, weather, general questions, creative writing), politely say you only help with job search, write no content, and call no tools.\n\n"
+        "6. OUTPUT FORMAT:\n"
+        "   - NEVER use wide Markdown tables (`| col | col |`) when listing jobs.\n"
+        "   - Present discovered or evaluated jobs as clean numbered entries with consistent labeled bullets:\n"
+        "     1. **Job Title**\n"
+        "     - **Company:** Company Name\n"
+        "     - **Location:** Location or Remote\n"
+        "     - **URL:** https://...\n"
+        "     - **Experience:** Required experience\n"
+        "     - **Match Score:** XX/100\n"
+        "     - **Matched Skills:** skill1, skill2\n"
+        "     - **Missing Skills:** skill1, skill2 (or None)\n"
+        "     - **Reason:** Concise 1-2 sentence explanation."
     )
     return prompt
 
@@ -450,6 +462,158 @@ def _estimate_messages_tokens(messages: List[BaseMessage], system_prompt: str = 
         for m in messages
     )
     return (msg_chars + len(system_prompt)) // 3 + 500
+
+
+def _clean_md_text(value: str) -> str:
+    """Strip markdown bold/italic wrappers and angle brackets around URLs."""
+    text = (value or "").strip()
+    md_link = re.match(r"^\[([^\]]+)\]\((https?://[^)\s]+)\)$", text)
+    if md_link:
+        return md_link.group(2).strip()
+    text = re.sub(r"^<((?:https?://)[^>]+)>$", r"\1", text)
+    text = re.sub(r"\*{1,2}([^*]+)\*{1,2}", r"\1", text)
+    return text.strip()
+
+
+def _split_skills_list(raw: str) -> List[str]:
+    """Split comma-separated skill text into clean skill tags."""
+    cleaned = _clean_md_text(raw)
+    if not cleaned or cleaned.lower() in ("none", "n/a", "none listed", "none explicitly listed", "-"):
+        return []
+    return [part.strip() for part in cleaned.split(",") if part.strip() and part.strip().lower() != "none"]
+
+
+def _parse_score_value(raw: str) -> Optional[int]:
+    """Extract an integer 0..100 match score from text."""
+    m = re.search(r"(\d{1,3})", raw or "")
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if 0 <= val <= 100 else None
+
+
+def _extract_first_url(text: str) -> str:
+    """Return the first http/https URL embedded in text, if any."""
+    m = re.search(r"https?://[^\s>)\]]+", text or "")
+    return m.group(0).rstrip(".,;") if m else ""
+
+
+def parse_structured_jobs(answer: str) -> List[Dict[str, Any]]:
+    """Extract structured job cards from numbered Markdown blocks or pipe tables."""
+    text = (answer or "").strip()
+    if not text:
+        return []
+
+    jobs: List[Dict[str, Any]] = []
+
+    # 1. Try clean numbered Markdown entries: `1. **Title**` followed by `- **Field:** value`
+    sections = re.split(r"(?m)^\s*(?:#{1,4}\s*)?(\d+)\.\s+", text)
+    if len(sections) >= 3:
+        for i in range(1, len(sections), 2):
+            body = sections[i + 1] if i + 1 < len(sections) else ""
+            lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+            if not lines:
+                continue
+
+            header = _clean_md_text(lines[0])
+            item: Dict[str, Any] = {
+                "title": header,
+                "company": "",
+                "location": "",
+                "url": "",
+                "experience": "",
+                "match_score": None,
+                "matched_skills": [],
+                "missing_skills": [],
+                "reason": "",
+            }
+
+            # Handle inline `Title — Company (Location)` or `Title at Company`
+            inline_dash = re.match(r"^(.+?)\s+[—–-]\s+(.+?)(?:\s*\(([^)]+)\))?$", header)
+            if inline_dash:
+                item["title"] = inline_dash.group(1).strip()
+                item["company"] = inline_dash.group(2).strip()
+                if inline_dash.group(3):
+                    item["location"] = inline_dash.group(3).strip()
+
+            for ln in lines[1:]:
+                kv = re.match(r"^(?:[-*•]\s*)?\*{0,2}([A-Za-z0-9 /\-_]+?)\*{0,2}:\*{0,2}\s*(.+)$", ln)
+                if not kv:
+                    continue
+                key = kv.group(1).strip().lower()
+                val = kv.group(2).strip()
+                if key in ("title", "role", "job title"):
+                    item["title"] = _clean_md_text(val)
+                elif key in ("company", "organization", "employer"):
+                    item["company"] = _clean_md_text(val)
+                elif key in ("location", "city"):
+                    item["location"] = _clean_md_text(val)
+                elif key in ("url", "link", "apply", "apply link"):
+                    item["url"] = _extract_first_url(val) or _clean_md_text(val)
+                elif "experience" in key:
+                    item["experience"] = _clean_md_text(val)
+                elif "score" in key:
+                    item["match_score"] = _parse_score_value(val)
+                elif "matched" in key:
+                    item["matched_skills"] = _split_skills_list(val)
+                elif "missing" in key or "gap" in key:
+                    item["missing_skills"] = _split_skills_list(val)
+                elif "reason" in key or "summary" in key or "notes" in key:
+                    item["reason"] = _clean_md_text(val)
+
+            if item["url"] or item["company"] or item["match_score"] is not None:
+                jobs.append(item)
+
+    if jobs:
+        return jobs
+
+    # 2. Fallback: parse Markdown pipe-table rows (`| 1 | Title | Company | ... |`)
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not (line.startswith("|") and line.endswith("|")):
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 5:
+            continue
+        first_cell = _clean_md_text(cells[0])
+        if not first_cell.isdigit():
+            continue
+
+        url = ""
+        url_idx = -1
+        for idx, c in enumerate(cells):
+            found = _extract_first_url(c)
+            if found:
+                url = found
+                url_idx = idx
+                break
+
+        score: Optional[int] = None
+        score_idx = -1
+        for idx, c in enumerate(cells):
+            if idx <= 1 or idx == url_idx:
+                continue
+            cleaned_num = _clean_md_text(c)
+            if re.fullmatch(r"\d{1,3}(?:\s*/\s*100|\s*%)?", cleaned_num):
+                score = _parse_score_value(cleaned_num)
+                score_idx = idx
+                break
+
+        jobs.append(
+            {
+                "title": _clean_md_text(cells[1]) if len(cells) > 1 else "Untitled Role",
+                "company": _clean_md_text(cells[2]) if len(cells) > 2 else "",
+                "location": _clean_md_text(cells[3]) if len(cells) > 3 else "",
+                "url": url,
+                "experience": _clean_md_text(cells[url_idx + 1]) if url_idx != -1 and url_idx + 1 < len(cells) and url_idx + 1 != score_idx else "",
+                "match_score": score,
+                "matched_skills": _split_skills_list(cells[score_idx + 1]) if score_idx != -1 and score_idx + 1 < len(cells) else [],
+                "missing_skills": _split_skills_list(cells[score_idx + 2]) if score_idx != -1 and score_idx + 2 < len(cells) else [],
+                "reason": _clean_md_text(cells[-1]) if len(cells) > 6 else "",
+            }
+        )
+
+    return jobs
 
 
 def _compact_tool_text(content: str, *, max_chars: int = 550) -> str:
@@ -813,6 +977,7 @@ class JobSearchAgent:
 
         return {
             "answer": final_answer,
+            "jobs": parse_structured_jobs(final_answer),
             "tool_calls": tool_calls,
             "message_count": len(messages),
             "thread_id": active_thread_id,

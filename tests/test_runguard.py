@@ -298,3 +298,47 @@ def test_build_run_config_accounts_for_pre_model_hook_steps():
     agent = JobSearchAgent(enable_langfuse=False)
     config, _ = agent._build_run_config(active_thread_id="t-1", steps_budget=12)
     assert config["recursion_limit"] == 38
+
+
+def test_parse_structured_jobs_numbered_and_table_formats():
+    """Verify parse_structured_jobs extracts structured cards from numbered Markdown and pipe tables."""
+    from jobsearchagent.agent import parse_structured_jobs
+
+    numbered_md = """Here are 2 matching roles:
+
+1. **Junior AI Engineer**
+- **Company:** NovaLabs
+- **Location:** Remote
+- **URL:** https://novalabs.ai/jobs/1
+- **Experience:** 0-2 years
+- **Match Score:** 78/100
+- **Matched Skills:** Python, LangGraph, FastAPI
+- **Missing Skills:** Qdrant
+- **Reason:** Strong fit for agentic workflows.
+
+2. **RAG Engineer** — Zenith AI (Bengaluru)
+- **URL:** https://zenith.io/jobs/rag
+- **Match Score:** 64
+- **Matched Skills:** Python, RAG
+- **Missing Skills:** None
+- **Reason:** Matches core RAG stack.
+"""
+    jobs = parse_structured_jobs(numbered_md)
+    assert len(jobs) == 2
+    assert jobs[0]["title"] == "Junior AI Engineer"
+    assert jobs[0]["company"] == "NovaLabs"
+    assert jobs[0]["match_score"] == 78
+    assert jobs[0]["matched_skills"] == ["Python", "LangGraph", "FastAPI"]
+    assert jobs[0]["missing_skills"] == ["Qdrant"]
+    assert jobs[1]["company"] == "Zenith AI"
+    assert jobs[1]["location"] == "Bengaluru"
+    assert jobs[1]["missing_skills"] == []
+
+    pipe_md = """| # | Job title | Company | Location | URL | Experience required | Match score | Matched skills | Missing skills | Reason |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | **Junior AI Engineer** | **CaliberFocus** | Chennai | <https://caliberfocus.com/jobs/ai> | 1-3 yr | **58** | Python, Git | Qdrant | Good fundamentals. |"""
+    table_jobs = parse_structured_jobs(pipe_md)
+    assert len(table_jobs) == 1
+    assert table_jobs[0]["title"] == "Junior AI Engineer"
+    assert table_jobs[0]["url"] == "https://caliberfocus.com/jobs/ai"
+    assert table_jobs[0]["match_score"] == 58

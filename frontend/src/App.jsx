@@ -201,6 +201,7 @@ export default function App() {
         <div className={activeTab === "agent" ? "" : "hidden"}>
           <AgentWorkspace
             onJobsUpdated={refreshJobs}
+            savedJobs={jobsData?.jobs || []}
             profileExists={profileExists}
             onGoToProfile={() => setActiveTab("profile")}
             authState={auth}

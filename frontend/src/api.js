@@ -63,6 +63,12 @@ export const api = {
     });
   },
   getJobs: () => request("/api/jobs"),
+  saveJob: (payload) =>
+    request("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   getExportCsvUrl: () => `${API_BASE}/api/jobs/export`,
   runAgent: (payload) =>
     request("/api/agent/run", {

@@ -83,7 +83,25 @@ class AgentRunRequest(BaseModel):
         description="Pause via LangGraph HITL interrupt before saving each job to CSV",
     )
     include_csv_tools: bool = Field(default=True)
+    auto_save: bool = Field(
+        default=False,
+        description="Automatically instruct the agent to save evaluated roles with match_score >= 60",
+    )
     thread_id: Optional[str] = Field(default=None)
+
+
+class SaveJobRequest(BaseModel):
+    """Request body for manually saving a job row to the user's CSV shortlist."""
+
+    url: str = Field(..., min_length=1)
+    title: str = Field(..., min_length=1)
+    company: str = Field(default="Unknown")
+    location: str = Field(default="Remote")
+    posted_date: str = Field(default="")
+    match_score: int = Field(default=0, ge=0, le=100)
+    matched_skills: List[str] | str = Field(default_factory=list)
+    missing_skills: List[str] | str = Field(default_factory=list)
+    reason: str = Field(default="")
 
 
 class AgentResumeRequest(BaseModel):
@@ -705,6 +723,24 @@ def create_app(
             "jobs": jobs_newest,
         }
 
+    @app.post("/api/jobs")
+    async def save_job_manual(payload: SaveJobRequest, request: Request) -> Dict[str, Any]:
+        """Save a job row directly to the active workspace's CSV shortlist (1-click UI save)."""
+        ws = _resolve_workspace(request)
+        assert ws is not None
+        store = CSVJobStore(csv_path=ws.csv_path, threshold=0)
+        return store.save_job(
+            url=payload.url,
+            title=payload.title,
+            company=payload.company or "Unknown",
+            location=payload.location or "Remote",
+            match_score=payload.match_score,
+            matched_skills=payload.matched_skills,
+            missing_skills=payload.missing_skills,
+            reason=payload.reason,
+            posted_date=payload.posted_date,
+        )
+
     @app.get("/api/jobs/export")
     async def export_jobs_csv(request: Request) -> FileResponse:
         ws = _resolve_workspace(request)
@@ -744,9 +780,15 @@ def create_app(
                 csv_path=ws.csv_path,
                 user_id=ws.subject_id,
             )
+            question_for_agent = payload.question
+            lower_q = question_for_agent.lower()
+            if payload.auto_save and "don't save" not in lower_q and "do not save" not in lower_q:
+                question_for_agent += (
+                    "\n\n(Auto-save is enabled: automatically call `save_job_to_csv` for any evaluated role with match_score >= 60.)"
+                )
             async with lock:
                 result = await agent.arun(
-                    payload.question,
+                    question_for_agent,
                     max_steps=payload.max_steps,
                     target_jobs=payload.target_jobs,
                     thread_id=payload.thread_id,
