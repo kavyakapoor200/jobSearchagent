@@ -342,3 +342,49 @@ def test_parse_structured_jobs_numbered_and_table_formats():
     assert table_jobs[0]["title"] == "Junior AI Engineer"
     assert table_jobs[0]["url"] == "https://caliberfocus.com/jobs/ai"
     assert table_jobs[0]["match_score"] == 58
+
+
+@pytest.mark.asyncio
+async def test_arun_recovers_partial_jobs_on_recursion_limit():
+    """Verify hitting recursion_limit recovers evaluated jobs from checkpoint instead of blank failure."""
+    from types import SimpleNamespace
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    agent = JobSearchAgent(enable_langfuse=False)
+
+    mock_graph = AsyncMock()
+    mock_graph.ainvoke.side_effect = RuntimeError("Recursion limit of 38 reached without hitting a stop condition")
+    mock_graph.aget_state.return_value = SimpleNamespace(
+        values={
+            "messages": [
+                HumanMessage(content="give me 5 jobs"),
+                AIMessage(content="", tool_calls=[{"id": "c1", "name": "firecrawl_scrape", "args": {"url": "https://nova.ai/1"}}]),
+                ToolMessage(content="# **Job Specification: Junior AI Engineer**\n- **Company:** NovaAI\n- **URL:** https://nova.ai/1", tool_call_id="c1"),
+            ]
+        }
+    )
+
+    mock_summary_llm = AsyncMock()
+    mock_summary_llm.ainvoke.return_value = AIMessage(
+        content=(
+            "1. **Junior AI Engineer**\n"
+            "- **Company:** NovaAI\n"
+            "- **Location:** Remote\n"
+            "- **URL:** https://nova.ai/1\n"
+            "- **Experience:** 0-2 years\n"
+            "- **Match Score:** 76/100\n"
+            "- **Matched Skills:** Python, LangGraph\n"
+            "- **Missing Skills:** None\n"
+            "- **Reason:** Matches junior profile."
+        )
+    )
+
+    agent._graph = mock_graph
+    agent._summary_llm = mock_summary_llm
+
+    result = await agent.arun("give me 5 jobs")
+    assert result["budget_exceeded"] is True
+    assert len(result["jobs"]) == 1
+    assert result["jobs"][0]["title"] == "Junior AI Engineer"
+    assert result["jobs"][0]["match_score"] == 76
+    assert len(result["tool_calls"]) == 1

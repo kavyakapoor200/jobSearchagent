@@ -404,3 +404,67 @@ def test_manual_save_job_endpoint_and_duplicate_skip(monkeypatch, tmp_path):
     res2 = client.post("/api/jobs", json=payload)
     assert res2.status_code == 200
     assert res2.json()["status"] == "skipped"
+
+
+def test_auto_save_persists_qualifying_jobs_without_llm_tool_calls(monkeypatch, tmp_path):
+    """Verify auto_save saves >= 60% parsed jobs directly in Python while skipping < 60%."""
+    import asyncio
+    from jobsearchagent.profile_builder import UserProfile
+
+    csv_path = tmp_path / "auto_jobs.csv"
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(
+        UserProfile(target_roles=["AI Engineer"], skills=["Python"], locations=["Remote"]).model_dump_json(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JOB_CSV_PATH", str(csv_path))
+    monkeypatch.setenv("JOB_PROFILE_PATH", str(profile_path))
+
+    mock_agent = AsyncMock()
+    mock_agent.aclose = AsyncMock()
+    mock_agent.arun.return_value = {
+        "answer": "Evaluated 2 jobs.",
+        "jobs": [
+            {
+                "url": "https://example.com/good-role",
+                "title": "Junior AI Engineer",
+                "company": "Acme AI",
+                "location": "Remote",
+                "match_score": 74,
+                "matched_skills": ["Python"],
+                "missing_skills": [],
+                "reason": "Great match.",
+            },
+            {
+                "url": "https://example.com/weak-role",
+                "title": "Senior Architect",
+                "company": "BigCo",
+                "location": "Remote",
+                "match_score": 45,
+                "matched_skills": [],
+                "missing_skills": ["Java"],
+                "reason": "Too senior.",
+            },
+        ],
+        "tool_calls": [],
+        "thread_id": "thread-auto-1",
+        "interrupted": False,
+    }
+
+    manager = AgentRuntimeManager(csv_path=csv_path, checkpoint_path=tmp_path / "checkpoints.db")
+    manager._agents[(False, True)] = mock_agent
+    manager._locks[(False, True)] = asyncio.Lock()
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", runtime_manager=manager, require_auth=False)
+    client = TestClient(app)
+
+    res = client.post(
+        "/api/agent/run",
+        json={"question": "give me 5 jobs", "auto_save": True, "require_save_approval": False},
+    )
+    assert res.status_code == 200
+    assert res.json()["auto_saved_count"] == 1
+
+    saved = client.get("/api/jobs").json()
+    assert saved["total"] == 1
+    assert saved["jobs"][0]["url"] == "https://example.com/good-role"

@@ -35,7 +35,7 @@ from jobsearchagent.auth import (
     AuthStore,
     WorkspaceContext,
 )
-from jobsearchagent.csv_tools import CSVJobStore, DEFAULT_CSV_PATH
+from jobsearchagent.csv_tools import CSVJobStore, DEFAULT_CSV_PATH, SAVE_THRESHOLD
 from jobsearchagent.observability import is_langfuse_configured
 from jobsearchagent.profile_builder import (
     UserProfile,
@@ -782,9 +782,18 @@ def create_app(
             )
             question_for_agent = payload.question
             lower_q = question_for_agent.lower()
-            if payload.auto_save and "don't save" not in lower_q and "do not save" not in lower_q:
+            should_auto_save = (
+                payload.auto_save
+                and "don't save" not in lower_q
+                and "do not save" not in lower_q
+            )
+            if should_auto_save and payload.require_save_approval:
                 question_for_agent += (
                     "\n\n(Auto-save is enabled: automatically call `save_job_to_csv` for any evaluated role with match_score >= 60.)"
+                )
+            elif should_auto_save and not payload.require_save_approval and "save" not in lower_q:
+                question_for_agent += (
+                    "\n\n(Do not waste turns calling `save_job_to_csv`; the backend saves qualifying roles automatically from your final evaluated list.)"
                 )
             async with lock:
                 result = await agent.arun(
@@ -793,6 +802,34 @@ def create_app(
                     target_jobs=payload.target_jobs,
                     thread_id=payload.thread_id,
                 )
+
+            if should_auto_save and not payload.require_save_approval and not result.get("interrupted"):
+                store = CSVJobStore(csv_path=ws.csv_path, threshold=SAVE_THRESHOLD)
+                auto_saved = 0
+                for job in result.get("jobs") or []:
+                    url = str(job.get("url") or "").strip()
+                    score = job.get("match_score")
+                    if not url or score is None:
+                        continue
+                    try:
+                        score_int = int(score)
+                    except (TypeError, ValueError):
+                        continue
+                    if score_int < SAVE_THRESHOLD:
+                        continue
+                    save_res = store.save_job(
+                        url=url,
+                        title=str(job.get("title") or "Untitled Role"),
+                        company=str(job.get("company") or "Unknown"),
+                        location=str(job.get("location") or "Remote"),
+                        match_score=score_int,
+                        matched_skills=job.get("matched_skills") or [],
+                        missing_skills=job.get("missing_skills") or [],
+                        reason=str(job.get("reason") or ""),
+                    )
+                    if save_res.get("status") == "saved":
+                        auto_saved += 1
+                result = {**result, "auto_saved_count": auto_saved}
             if result.get("thread_id"):
                 manager.register_thread(
                     result["thread_id"],

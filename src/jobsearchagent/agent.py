@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 import groq
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_groq import ChatGroq
 from langgraph.checkpoint.memory import MemorySaver
@@ -106,6 +106,8 @@ def build_system_prompt(
         "   - Use ONLY facts from tool results or the profile. Never invent facts.\n"
         "   - If a page cannot be read, mark the job as unknown instead of guessing.\n"
         "   - NEVER call `firecrawl_scrape` on the same URL more than once in a run.\n"
+        "   - When evaluating multiple job URLs, batch `firecrawl_scrape` calls 2-3 URLs at a time in parallel instead of scraping one-by-one.\n"
+        "   - If fewer than the requested number of roles score >= 60 after thorough search batches, present the best evaluated candidates found rather than looping past the step budget.\n"
         "   - Be concise and targeted. Fulfill the user request with minimal tool calls.\n\n"
         "5. SCOPE RESTRICTION:\n"
         "   - For any requests outside job search (stories, weather, general questions, creative writing), politely say you only help with job search, write no content, and call no tools.\n\n"
@@ -782,6 +784,7 @@ class JobSearchAgent:
             self.system_prompt = build_phase2_system_prompt(profile_path=self.profile_path)
         self.csv_path = csv_path
         self._graph = None
+        self._summary_llm = None
 
     async def _init_persistent_checkpointer(self) -> None:
         """Initialize AsyncSqliteSaver when checkpoint_path is configured and no explicit checkpointer was passed."""
@@ -826,6 +829,7 @@ class JobSearchAgent:
             groq_api_key=os.getenv("GROQ_API_KEY"),
             max_retries=3,
         )
+        self._summary_llm = llm
         llm_with_tools = llm.bind_tools(self.tools).with_retry(
             retry_if_exception_type=(groq.BadRequestError,),
             stop_after_attempt=3,
@@ -919,6 +923,20 @@ class JobSearchAgent:
         trace_url = resolve_trace_url(trace_id) if trace_id else None
         return trace_id, trace_url
 
+    @staticmethod
+    def _extract_tool_calls(messages: List[BaseMessage]) -> List[Dict[str, Any]]:
+        """Extract executed tool call summaries from LangGraph message history."""
+        tool_calls: List[Dict[str, Any]] = []
+        for msg in messages:
+            if hasattr(msg, "tool_calls") and msg.tool_calls:
+                for tc in msg.tool_calls:
+                    tool_calls.append({
+                        "tool": tc.get("name"),
+                        "args": tc.get("args"),
+                        "id": tc.get("id"),
+                    })
+        return tool_calls
+
     def _parse_agent_result(
         self,
         result: Dict[str, Any],
@@ -937,16 +955,7 @@ class JobSearchAgent:
                 interrupt_info = interrupts[0].value
 
         messages = result.get("messages", []) if isinstance(result, dict) else []
-        tool_calls: List[Dict[str, Any]] = []
-
-        for msg in messages:
-            if hasattr(msg, "tool_calls") and msg.tool_calls:
-                for tc in msg.tool_calls:
-                    tool_calls.append({
-                        "tool": tc.get("name"),
-                        "args": tc.get("args"),
-                        "id": tc.get("id"),
-                    })
+        tool_calls = self._extract_tool_calls(messages)
 
         final_answer = ""
         for msg in reversed(messages):
@@ -996,6 +1005,91 @@ class JobSearchAgent:
             },
         }
 
+    async def _recover_partial_result_on_budget(
+        self,
+        *,
+        question: str,
+        config: Dict[str, Any],
+        active_thread_id: str,
+        steps_budget: int,
+        handler: Optional[Any],
+    ) -> Dict[str, Any]:
+        """Synthesize partial job cards from checkpoint state if recursion limit is hit mid-search."""
+        messages: List[BaseMessage] = []
+        if self._graph is not None and hasattr(self._graph, "aget_state"):
+            try:
+                snapshot = await self._graph.aget_state(config)
+                values = getattr(snapshot, "values", None) or {}
+                if isinstance(values, dict):
+                    messages = list(values.get("messages", []))
+            except Exception as state_exc:
+                logger.warning("Could not load checkpoint state on budget limit: %s", state_exc)
+
+        tool_calls = self._extract_tool_calls(messages)
+        tool_outputs = [
+            _compact_tool_text(str(m.content), max_chars=750)
+            for m in messages
+            if isinstance(m, ToolMessage) and str(m.content).strip()
+        ]
+
+        final_answer = "Budget exceeded: maximum agent iterations reached."
+        recovered_jobs: List[Dict[str, Any]] = []
+
+        if tool_outputs and self._summary_llm is not None:
+            joined_findings = "\n\n---\n\n".join(tool_outputs[-8:])[:9000]
+            try:
+                summary_msg = await self._summary_llm.ainvoke(
+                    [
+                        SystemMessage(content=self.system_prompt),
+                        HumanMessage(
+                            content=(
+                                f"Original user request: {question}\n\n"
+                                f"The step limit was reached before final formatting. Using ONLY the tool results collected below, "
+                                f"present the best evaluated/relevant job opportunities found so far using the exact numbered format "
+                                f"(Title, Company, Location, URL, Experience, Match Score: XX/100, Matched Skills, Missing Skills, Reason). "
+                                f"Do NOT invent any URL or detail not present below:\n\n{joined_findings}"
+                            )
+                        ),
+                    ]
+                )
+                recovered_text = str(getattr(summary_msg, "content", "") or "").strip()
+                if recovered_text:
+                    final_answer = (
+                        f"> Note: Step budget reached — showing the best results gathered so far.\n\n"
+                        f"{recovered_text}"
+                    )
+                    recovered_jobs = parse_structured_jobs(recovered_text)
+            except Exception as sum_exc:
+                logger.warning("Partial budget recovery summary failed: %s", sum_exc)
+
+        trace_id, trace_url = self._finalize_observability(
+            handler=handler,
+            active_thread_id=active_thread_id,
+            tool_calls_count=len(tool_calls) or len(self.runguard.call_history),
+            interrupted=False,
+            budget_exceeded=True,
+        )
+        return {
+            "answer": final_answer,
+            "jobs": recovered_jobs,
+            "tool_calls": tool_calls,
+            "message_count": len(messages) or steps_budget * 2,
+            "budget_exceeded": True,
+            "thread_id": active_thread_id,
+            "trace_id": trace_id,
+            "trace_url": trace_url,
+            "interrupted": False,
+            "hitl": self.runguard.get_hitl_status(),
+            "guardrail": {
+                "target_jobs": self.runguard.capped_jobs,
+                "requested_jobs": self.runguard.requested_jobs,
+                "max_steps": steps_budget,
+                "hitl_expansion_required": self.runguard.requires_hitl_expansion,
+                "dedup_hits": self.runguard.dedup_hits,
+                "tpm_cooldowns": self.runguard.tpm_cooldowns,
+            },
+        }
+
     async def arun(
         self,
         question: str,
@@ -1025,26 +1119,15 @@ class JobSearchAgent:
         try:
             result = await self._graph.ainvoke(inputs, config=config)
         except Exception as exc:
-            # Handle recursion budget exhaustion gracefully
+            # Handle recursion budget exhaustion gracefully with partial checkpoint recovery
             if "recursion" in str(exc).lower():
-                trace_id, trace_url = self._finalize_observability(
-                    handler=handler,
+                return await self._recover_partial_result_on_budget(
+                    question=question,
+                    config=config,
                     active_thread_id=active_thread_id,
-                    tool_calls_count=len(self.runguard.call_history),
-                    interrupted=False,
-                    budget_exceeded=True,
+                    steps_budget=steps_budget,
+                    handler=handler,
                 )
-                return {
-                    "answer": "Budget exceeded: maximum agent iterations reached.",
-                    "tool_calls": [],
-                    "message_count": steps_budget * 2,
-                    "budget_exceeded": True,
-                    "thread_id": active_thread_id,
-                    "trace_id": trace_id,
-                    "trace_url": trace_url,
-                    "interrupted": False,
-                    "hitl": self.runguard.get_hitl_status(),
-                }
             if handler is not None:
                 flush_langfuse()
             raise exc
