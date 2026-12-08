@@ -215,7 +215,9 @@ class RunGuard:
         self.capped_jobs = min(target_jobs, self.max_batch_size)
         self.requires_hitl_expansion = target_jobs > self.max_batch_size
         self.max_steps = max(8, int(self.capped_jobs * 2.5))
+        self.max_search_calls = max(4, min(8, self.capped_jobs + 1))
         self.processed_jobs_count = 0
+        self.search_calls_count = 0
 
         self.cache: Dict[str, Any] = {}
         self.call_history: List[Dict[str, Any]] = []
@@ -229,13 +231,16 @@ class RunGuard:
         self.capped_jobs = min(target_jobs, self.max_batch_size)
         self.requires_hitl_expansion = target_jobs > self.max_batch_size
         self.max_steps = max(8, int(self.capped_jobs * 2.5))
+        self.max_search_calls = max(4, min(8, self.capped_jobs + 1))
         self.processed_jobs_count = 0
+        self.search_calls_count = 0
 
     def reset(self) -> None:
         """Clear cache, call history, and per-run guardrail counters before execution."""
         self.cache.clear()
         self.call_history.clear()
         self.processed_jobs_count = 0
+        self.search_calls_count = 0
         self.dedup_hits = 0
         self.tpm_cooldowns = 0
 
@@ -356,6 +361,33 @@ class RunGuard:
 
         return None
 
+    def _consume_search_slot(self, tool_name: str, kwargs: Dict[str, Any]) -> Optional[str]:
+        """Enforce deterministic per-run search cap so the agent never spins endlessly on searches."""
+        if tool_name not in ("jobs_search", "firecrawl_search"):
+            return None
+        if self.search_calls_count >= self.max_search_calls:
+            logger.info(
+                "RunGuard: Search cap reached (%d/%d) - blocking extra '%s'.",
+                self.search_calls_count,
+                self.max_search_calls,
+                tool_name,
+            )
+            record_guardrail_event(
+                "runguard.search_cap_reached",
+                input_data={"tool": tool_name, "args": kwargs},
+                output_data={
+                    "search_calls_count": self.search_calls_count,
+                    "max_search_calls": self.max_search_calls,
+                },
+                status_message=f"Blocked extra {tool_name} after reaching {self.max_search_calls} searches",
+            )
+            return (
+                f"RunGuard: Search cap reached ({self.search_calls_count}/{self.max_search_calls} searches executed). "
+                "Stop searching now and immediately scrape/evaluate the best candidate URLs already collected."
+            )
+        self.search_calls_count += 1
+        return None
+
     def wrap_tool(self, tool: BaseTool) -> BaseTool:
         """Wrap a tool with deduplication caching, token pacing, and native LangGraph HITL interrupts."""
         orig_func = tool.func
@@ -377,6 +409,10 @@ class RunGuard:
                     status_message=f"Blocked duplicate call to {tool.name}",
                 )
                 return cached
+
+            cap_msg = self._consume_search_slot(tool.name, kwargs)
+            if cap_msg is not None:
+                return cap_msg
 
             # Proactive token pacing before executing potentially heavy tool
             await self.pace_tokens(estimated_tokens=500)
@@ -410,6 +446,10 @@ class RunGuard:
                     status_message=f"Blocked duplicate call to {tool.name}",
                 )
                 return cached
+
+            cap_msg = self._consume_search_slot(tool.name, kwargs)
+            if cap_msg is not None:
+                return cap_msg
 
             if orig_func:
                 result = orig_func(**kwargs)

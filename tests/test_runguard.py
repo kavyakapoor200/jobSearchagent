@@ -388,3 +388,46 @@ async def test_arun_recovers_partial_jobs_on_recursion_limit():
     assert result["jobs"][0]["title"] == "Junior AI Engineer"
     assert result["jobs"][0]["match_score"] == 76
     assert len(result["tool_calls"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_runguard_max_search_calls_cap():
+    """Verify RunGuard enforces max_search_calls cleanly without blocking scrapes."""
+    assert RunGuard(target_jobs=1).max_search_calls == 4
+    assert RunGuard(target_jobs=5).max_search_calls == 6
+    assert RunGuard(target_jobs=10).max_search_calls == 8
+
+    search_hits = 0
+    scrape_hits = 0
+
+    @tool
+    def jobs_search(query: str) -> str:
+        """Search jobs."""
+        nonlocal search_hits
+        search_hits += 1
+        return f"Found results for {query}"
+
+    @tool
+    def firecrawl_scrape(url: str) -> str:
+        """Scrape URL."""
+        nonlocal scrape_hits
+        scrape_hits += 1
+        return f"Scraped {url}"
+
+    guard = RunGuard(target_jobs=5)  # max_search_calls = 6
+    guarded_search = guard.wrap_tool(jobs_search)
+    guarded_scrape = guard.wrap_tool(firecrawl_scrape)
+
+    for i in range(6):
+        res = await guarded_search.ainvoke({"query": f"ai engineer {i}"})
+        assert "Found results" in res
+    assert search_hits == 6
+
+    blocked = await guarded_search.ainvoke({"query": "ai engineer extra"})
+    assert "Search cap reached (6/6" in blocked
+    assert search_hits == 6  # underlying tool was NOT called again
+
+    # Scrape tools remain unaffected after search cap is reached
+    scraped = await guarded_scrape.ainvoke({"url": "https://example.com/job/1"})
+    assert scraped == "Scraped https://example.com/job/1"
+    assert scrape_hits == 1
