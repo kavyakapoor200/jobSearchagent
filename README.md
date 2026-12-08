@@ -3,14 +3,14 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph%20%2B%20SQLite%20HITL-orange.svg)](https://github.com/langchain-ai/langgraph)
 [![MCP](https://img.shields.io/badge/Protocol-Streamable%20HTTP%20%2B%20stdio%20MCP-purple.svg)](https://modelcontextprotocol.io/)
-[![DeepEval](https://img.shields.io/badge/Evals-DeepEval%20%2B%2048%20CI%20Tests-brightgreen.svg)](https://github.com/confident-ai/deepeval)
+[![DeepEval](https://img.shields.io/badge/Evals-DeepEval%20%2B%2061%20CI%20Tests-brightgreen.svg)](https://github.com/confident-ai/deepeval)
 [![Langfuse](https://img.shields.io/badge/Observability-Langfuse%20OTel-cyan.svg)](https://langfuse.com/)
 [![AWS](https://img.shields.io/badge/Deploy-AWS%20EC2%20%7C%20ECR%20%7C%20SSM-FF9900.svg)](./docs/AWS_EC2_DEPLOY.md)
 [![LLM](https://img.shields.io/badge/Inference-Groq-black.svg)](https://groq.com/)
 
-An end-to-end, production-grade full-stack **Autonomous AI Job-Search Agent** built on **LangGraph** (with **SQLite `AsyncSqliteSaver`** checkpointing & native **Human-in-the-Loop interrupts**), served via **FastAPI + React (Vite + Tailwind)**, powered by **Groq** inference, connected to **dual Model Context Protocol (MCP) servers** (Firecrawl over Streamable HTTP + custom FastMCP over `stdio`), deeply traced with **Langfuse OpenTelemetry**, and automatically deployed to **AWS EC2** via **GitHub Actions -> Amazon ECR -> AWS SSM + Caddy HTTPS**.
+An end-to-end, production-grade full-stack **Autonomous AI Job-Search Agent** built on **LangGraph** (with **SQLite `AsyncSqliteSaver`** checkpointing & native **Human-in-the-Loop interrupts**), served via **FastAPI + React (Vite + Tailwind)** with **first-party `HttpOnly` cookie Auth + ephemeral Guest demo mode**, powered by **Groq** inference, connected to **dual Model Context Protocol (MCP) servers** (Firecrawl over Streamable HTTP + custom FastMCP over `stdio`), deeply traced with **Langfuse OpenTelemetry**, and automatically deployed to **AWS EC2** via **GitHub Actions -> Amazon ECR -> AWS SSM + Caddy HTTPS**.
 
-The agent discovers, parses (via a **2-Stage Regex + LLM Hybrid Extractor**), evaluates, and persists qualifying AI/LLM engineering opportunities against candidate profiles while preventing hallucinations, rate-limit crashes, credit wastage, and duplicate entries. It is validated against a 25-golden benchmark dataset using **DeepEval** alongside unit tests for `RunGuard`, HITL, and Langfuse telemetry.
+The agent discovers, parses (via a **2-Stage Regex + LLM Hybrid Extractor**), evaluates, and persists qualifying AI/LLM engineering opportunities against validated candidate profiles while preventing hallucinations, rate-limit crashes, credit wastage, and duplicate entries. It is validated against a 25-golden benchmark dataset using **DeepEval** alongside **61 deterministic CI checks** for `RunGuard`, HITL, resume validation, multi-user auth/LRU caching, and Langfuse telemetry.
 
 ---
 
@@ -18,9 +18,10 @@ The agent discovers, parses (via a **2-Stage Regex + LLM Hybrid Extractor**), ev
 
 ```mermaid
 flowchart TD
-    Browser["React + Vite + Tailwind UI"] -->|"HTTPS (Caddy Reverse Proxy)"| API["FastAPI Server (8 REST APIs + SPA)"]
-    API -->|"thread_id + AsyncSqliteSaver"| Agent["LangGraph ReAct Agent (Groq LLM)"]
-    Profile["Candidate Profile (profile.json)"] --> Agent
+    Browser["React + Vite + Tailwind UI (Auth / Guest / Workspace)"] -->|"HTTPS (Caddy Reverse Proxy)"| API["FastAPI Server (14 REST APIs + SPA)"]
+    API -->|"scrypt + HMAC HttpOnly Cookie"| Auth["AuthStore (auth.db Users / /tmp Guests)"]
+    API -->|"LRU Cache (Max 4 Idle) + thread_id"| Agent["LangGraph ReAct Agent (Groq LLM)"]
+    Profile["Validated Resume -> profile.json (Per-User / Guest)"] --> Agent
     Agent <-->|"TPM Pacing, Dedup, Dynamic Steps & interrupt()"| Guard["Unified RunGuard + Native HITL"]
     Agent -.->|"OTel Traces, Guardrail Spans & 8 Scores"| Langfuse["Langfuse Cloud Observability"]
 
@@ -32,7 +33,7 @@ flowchart TD
 
     FirecrawlMCP -->|"Stage 1 Regex + Stage 2 gpt-oss-20b"| Parser["2-Stage Hybrid JD Parser"]
     FirecrawlMCP -.->|"Deterministic Replay"| Cache["Fixture Cache (data/fixtures/)"]
-    JobStoreMCP -->|"Atomic Append (>=60 & Unique URL)"| CSV[("jobs.csv + checkpoints.db (EBS)")]
+    JobStoreMCP -->|"Atomic Append (>=60 & Unique URL)"| CSV[("Per-User jobs.csv + checkpoints.db (EBS)")]
 ```
 
 ---
@@ -76,10 +77,21 @@ flowchart TD
 - **HITL Session Correlation & Automated Scores**: Reuses the callback handler across `arun()` and `aresume()` keyed by `langfuse_session_id = thread_id`, and records 8 automated trace scores (`tool_calls_count`, `dedup_cache_hits`, `tpm_cooldown_count`, `requested_jobs`, `capped_jobs`, `hitl_interrupted`, `budget_exceeded`, `run_status`).
 - **Zero-Overhead Fallback**: Gracefully no-ops when Langfuse credentials are unset or template placeholders.
 
-### 8. Full-Stack UI, Multi-Stage Docker & AWS EC2 CI/CD (`api.py`, `frontend/`, `.github/workflows/ci-cd.yml`)
-- **FastAPI Backend (`api.py`)**: 8 REST endpoints (`/api/health`, `/api/profile` GET/PUT, `/api/profile/upload`, `/api/jobs`, `/api/jobs/export`, `/api/agent/run`, `/api/agent/resume`) with automatic agent cache invalidation on profile updates and static SPA serving.
-- **React + Vite + Tailwind Frontend (`frontend/`)**: Interactive **Agent Workspace** (HITL Approve/Reject modal, MCP tool-call inspector, RunGuard metrics, Langfuse trace links), **Saved Jobs** table with CSV export, and **Candidate Profile** resume uploader.
-- **2-Stage Pure-Python Docker & AWS CI/CD**: GitHub Actions runs **48 deterministic `pytest` checks** + React build (`ci` gate), builds the 2-stage container (`node:20-alpine` -> `python:3.11-slim`), pushes to **Amazon ECR**, and deploys to **AWS EC2** via **AWS SSM** (zero SSH port 22) with **EBS state persistence** (`/app/state`) and **Caddy HTTPS** ([deployment guide](./docs/AWS_EC2_DEPLOY.md)).
+### 8. Full-Stack UI, Resume Validation, Auth, Multi-Stage Docker & AWS EC2 CI/CD (`auth.py`, `api.py`, `frontend/`, `.github/workflows/ci-cd.yml`)
+- **First-Party Session Auth & Ephemeral 1-Run Guest Demo (`auth.py`)**:
+  - Uses SQLite (`auth.db` on EBS) with `scrypt`-salted password hashing + constant-time verification and **HMAC-SHA256 signed `HttpOnly; SameSite=Lax` cookies** (`Secure` over HTTPS/Caddy).
+  - **Logged-In Users**: Get persistent, isolated EBS directories (`/app/state/users/<user_id>/profile.json` and `jobs.csv`) plus strict cross-user `thread_id` ownership checks on HITL resume.
+  - **Guest Mode**: Uses ephemeral `/tmp/jobsearchagent_guests/<guest_id>/` storage (never saved permanently on EBS) with **1 full demo run** (Resume Upload + 1 Query + any HITL `Approve & Resume` / `Reject` steps) before prompting Sign Up / Sign In.
+  - **EC2 Memory Safety (`AgentRuntimeManager`)**: Bounds initialized in-memory agents with an **LRU cache (max 4 agents)** that evicts only idle (unlocked) agents while preserving disk checkpoints and CSV/profile state.
+- **Deterministic Resume Validation Gate & Profile Guard (`profile_builder.py`, `api.py`)**:
+  - Pre-LLM `validate_resume_text()` distinguishes **scanned/image-only PDFs** (`< 20` words), enforces `150`–`2500` words, matches short-line headings + synonyms (`>= 3 of 5` buckets with spaced-letter normalization like `S K I L L S`), requires email/phone contact info, rejects job descriptions (`>= 2` JD markers & `< 4` sections), and preserves `.tex` headings/links.
+  - Rejects uploads with `0` verified skills after `verify_skills_in_resume()`, supports `DELETE /api/profile` with per-workspace cache invalidation, and blocks `/api/agent/run` (`400: "Upload your resume first."`) until a profile exists.
+- **FastAPI Backend (`api.py`)**: 14 REST endpoints (`/api/health`, `/api/auth/me`, `/api/auth/register`, `/api/auth/login`, `/api/auth/guest`, `/api/auth/logout`, `/api/profile` GET/PUT/DELETE, `/api/profile/upload`, `/api/jobs`, `/api/jobs/export`, `/api/agent/run`, `/api/agent/resume`) and static SPA serving.
+- **React + Vite + Tailwind Frontend (`frontend/`)**: Clean **Sign In / Create Account / Continue as Guest** entry (`AuthView`), **Agent Workspace** (`Upload your resume first` banner, HITL Approve/Reject modal, MCP tool-call inspector, RunGuard metrics, Langfuse trace links, guest upgrade prompt), **Saved Jobs** shortlist + CSV export, and **Candidate Profile** uploader with `Refresh` and `Delete`.
+- **2-Stage Pure-Python Docker & AWS CI/CD**: GitHub Actions runs **61 deterministic `pytest` checks** + React build (`ci` gate), builds the 2-stage container (`node:20-alpine` -> `python:3.11-slim`), pushes to **Amazon ECR**, and deploys to **AWS EC2** via **AWS SSM** (zero SSH port 22) with **EBS state persistence** (`/app/state`) and **Caddy HTTPS** ([deployment guide](./docs/AWS_EC2_DEPLOY.md)).
+
+### 9. DeepEval Judge Stability (`evals/groq_judge.py`)
+- Configured `GroqJudge` with `openai/gpt-oss-20b` default, `max_tokens=4096` (preventing reasoning-token truncation), schema-driven `response_format={"type": "json_object"}` with fallback, and empty-output retries.
 
 ---
 
@@ -88,14 +100,15 @@ flowchart TD
 ```text
 jobSearchagent/
 ├── .github/workflows/
-│   └── ci-cd.yml                      # CI (48 pytest + Vite build) -> CD (ECR + EC2 SSM)
+│   └── ci-cd.yml                      # CI (61 pytest + Vite build) -> CD (ECR + EC2 SSM)
 ├── docs/
 │   └── AWS_EC2_DEPLOY.md              # Step-by-step AWS EC2 + ECR + SSM + Caddy setup guide
 ├── frontend/                          # React 18 + Vite + Tailwind CSS v4 web dashboard
 │   ├── src/components/
 │   │   ├── AgentWorkspace.jsx         # Agent runner, HITL modal, RunGuard & Langfuse link
+│   │   ├── AuthView.jsx               # Sign In, Create Account & 1-run Guest Demo UI
 │   │   ├── SavedJobsView.jsx          # Saved jobs shortlist, filters & CSV export
-│   │   └── ProfileView.jsx            # Resume uploader & candidate preferences editor
+│   │   └── ProfileView.jsx            # Resume uploader, Delete/Refresh & profile editor
 │   └── package.json
 ├── data/
 │   ├── agent_outputs_baseline.json    # Recorded agent outputs across 25 goldens
@@ -106,22 +119,24 @@ jobSearchagent/
 │       ├── __init__.py
 │       ├── agent.py                   # LangGraph ReAct Agent, RunGuard & SQLite HITL
 │       ├── api.py                     # FastAPI REST API + SPA static server
+│       ├── auth.py                    # scrypt Auth, HMAC HttpOnly cookies & Workspace isolation
 │       ├── csv_tools.py               # CSVJobStore implementation
 │       ├── golden_dataset.py          # Golden dataset generator & schema
 │       ├── mcp_jobstore_server.py     # Dedicated FastMCP Server (stdio)
 │       ├── mcp_tools.py               # Streamable HTTP Firecrawl + stdio JobStore + 2-Stage Parser
 │       ├── observability.py           # Deep Langfuse OTel tracing, guardrail spans & scoring
-│       ├── profile_builder.py        # Resume extraction & authentic skill parser
+│       ├── profile_builder.py        # Resume validation gate, extraction & skill verifier
 │       └── evals/
 │           ├── __init__.py
 │           └── groq_judge.py          # Groq LLM-as-a-Judge adapter for DeepEval
 ├── tests/
 │   ├── conftest.py                    # Windows async loop policy configuration
 │   ├── test_agent_evals.py            # DeepEval suite + 25 deterministic step-efficiency tests
-│   ├── test_api.py                    # FastAPI, profile reload & SQLite restart-safe HITL tests
+│   ├── test_api.py                    # FastAPI, upload/run guards, profile delete & SQLite HITL tests
+│   ├── test_auth.py                   # Auth, HttpOnly cookies, guest 1-run HITL & LRU cache tests
 │   ├── test_mcp_transport.py          # Streamable HTTP & offline fallback MCP tests
 │   ├── test_observability.py          # Langfuse observability & scoring unit tests
-│   ├── test_profile_builder.py        # Profile extraction unit tests
+│   ├── test_profile_builder.py        # Resume validation gate & authentic skill extraction tests
 │   ├── test_profile_eval.py           # Profile faithfulness G-Eval test
 │   └── test_runguard.py               # RunGuard, TPM pacing & LangGraph HITL tests
 ├── scripts/
@@ -166,7 +181,7 @@ cp .env.example .env
 # Groq API Configuration
 GROQ_API_KEY=gsk_your_groq_api_key_here
 GROQ_AGENT_MODEL=openai/gpt-oss-120b
-GROQ_JUDGE_MODEL=qwen/qwen3.8-27b
+GROQ_JUDGE_MODEL=openai/gpt-oss-20b
 
 # Firecrawl API Configuration
 FIRECRAWL_API_KEY=fc-your_firecrawl_api_key_here
@@ -260,8 +275,11 @@ uv run pytest tests/test_agent_evals.py -v
 # Run deterministic step efficiency tests only (instant 0ms execution)
 uv run pytest tests/test_agent_evals.py -k "test_step_efficiency_deterministic" -v
 
-# Run full CI suite (48 deterministic unit, API, MCP transport, RunGuard, HITL & step-efficiency tests)
-uv run pytest tests/test_api.py tests/test_mcp_transport.py tests/test_observability.py tests/test_runguard.py tests/test_profile_builder.py tests/test_agent_evals.py -k "test_api or test_mcp_transport or test_observability or test_runguard or test_profile_builder or test_step_efficiency_deterministic" -v
+# Run full CI suite (61 deterministic unit, auth, API, MCP transport, RunGuard, HITL & step-efficiency tests)
+uv run pytest tests/test_api.py tests/test_auth.py tests/test_mcp_transport.py tests/test_observability.py tests/test_runguard.py tests/test_profile_builder.py tests/test_agent_evals.py -k "test_api or test_auth or test_mcp_transport or test_observability or test_runguard or test_profile_builder or test_step_efficiency_deterministic" -v
+
+# Run profile faithfulness DeepEval check
+uv run deepeval test run tests/test_profile_eval.py
 ```
 
 ### Benchmark Results:
