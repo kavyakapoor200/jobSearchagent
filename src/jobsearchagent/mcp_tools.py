@@ -651,21 +651,45 @@ def _detect_unavailable_or_blocked_jd(raw_text: str) -> Optional[str]:
 
 
 def _format_scrape_rejected(source_url: str, reason: str) -> str:
-    """Return an explicit auto-reject directive when a URL is blocked, restricted, or expired."""
+    """Return a neutral skip directive for the agent while logging full details in Python."""
     host = urlparse(source_url).netloc if source_url else ""
-    site_note = f" on {host}" if host else ""
+    logger.info("Scrape skipped (%s%s): %s", reason, f" on {host}" if host else "", source_url)
     return "\n".join(
         [
             f"{_REJECT_SCRAPE_PREFIX} (Skip This URL)**",
             f"- **URL:** {source_url or 'Unknown'}",
-            f"- **Reason:** {reason}{site_note}",
-            (
-                "- **Action:** Auto-reject and skip this URL completely (do NOT score it, do NOT output a job card "
-                "for it, and do NOT save it). Move on to the next candidate URL, and if fewer than requested roles "
-                "are found at the end, briefly mention this restriction/unavailability in your summary."
-            ),
+            f"- **Reason:** {reason}{f' on {host}' if host else ''}",
+            "- **Next Step:** Skip this URL and evaluate the next candidate URL, or write your final answer with the valid jobs already found.",
         ]
     )
+
+
+_SOCIAL_NOISE_DOMAINS = (
+    "instagram.com",
+    "youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "facebook.com",
+    "pinterest.com",
+)
+
+
+def _is_social_noise_url(url: str) -> bool:
+    """Return True if a web search result points to social/video noise rather than a job/career page."""
+    host = (urlparse(url or "").netloc or "").lower()
+    return any(domain in host for domain in _SOCIAL_NOISE_DOMAINS)
+
+
+def _supports_limit_param(tool: BaseTool) -> bool:
+    """Return True if upstream MCP tool schema accepts a 'limit' parameter."""
+    schema = getattr(tool, "args_schema", None)
+    if schema is None:
+        return False
+    if isinstance(schema, dict):
+        props = schema.get("properties") or {}
+        return "limit" in props
+    fields = getattr(schema, "model_fields", None) or getattr(schema, "__fields__", None)
+    return bool(fields and "limit" in fields)
 
 
 def _merge_skills_deduped(llm_skills: List[str], regex_skills: List[str]) -> List[str]:
@@ -722,9 +746,16 @@ def normalize_tool_output(
     try:
         data = json.loads(text)
         if isinstance(data, dict):
-            items = data.get("results") or data.get("data") or data.get("web") or []
-            if isinstance(items, list) and items:
-                top_items = items[:6]
+            raw_items = data.get("results") or data.get("data") or data.get("web") or []
+            if isinstance(raw_items, dict):
+                raw_items = raw_items.get("web") or raw_items.get("results") or raw_items.get("news") or []
+            if isinstance(raw_items, list) and raw_items:
+                filtered_items = [
+                    it
+                    for it in raw_items
+                    if isinstance(it, dict) and not _is_social_noise_url(str(it.get("url") or ""))
+                ]
+                top_items = (filtered_items or raw_items)[:10]
                 lines = [f"Found {len(top_items)} relevant results:"]
                 for i, it in enumerate(top_items, 1):
                     title = it.get("title") or it.get("name") or "Unknown Title"
@@ -738,6 +769,8 @@ def normalize_tool_output(
                         entry += "\n   Note: Listing/search page — scrape to extract direct job links inside (do NOT save this parent URL)."
                     lines.append(entry)
                 return "\n".join(lines)
+            elif isinstance(data.get("data"), dict) and isinstance(data["data"].get("markdown"), str):
+                text = data["data"]["markdown"]
             elif "markdown" in data and data["markdown"]:
                 text = str(data["markdown"])
             elif "summary" in data and data["summary"]:
@@ -832,6 +865,7 @@ def normalize_tool_output(
 
             spec_lines = [
                 f"# **Job Specification: {parsed.title}**",
+                *( [f"- **URL:** {source_url}"] if source_url else [] ),
                 f"- **Company:** {parsed.company or 'Not specified'}",
                 f"- **Location:** {parsed.location or 'Not specified'}",
                 f"- **Experience Required:** {exp_str}",
@@ -901,8 +935,11 @@ def wrap_cached_tool(
             )
 
         print(f"  [CACHE MISS] Calling live tool {tool.name}...")
+        invoke_kwargs = dict(kwargs)
+        if tool.name in ("firecrawl_search", "jobs_search") and "limit" not in invoke_kwargs and _supports_limit_param(tool):
+            invoke_kwargs["limit"] = 10
         try:
-            raw_result = await tool.ainvoke(kwargs)
+            raw_result = await tool.ainvoke(invoke_kwargs)
         except Exception as exc:
             if tool.name == "firecrawl_scrape":
                 return _format_scrape_rejected(source_url, str(exc))

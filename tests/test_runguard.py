@@ -536,3 +536,65 @@ async def test_arun_target_jobs_overrides_prompt():
     assert "Target Jobs = 3" in sent_msg
     assert "return 3 matching roles" in sent_msg
     assert agent.runguard.requested_jobs == 3
+
+
+@pytest.mark.asyncio
+async def test_runguard_url_state_recovery_and_neutral_skip_handling():
+    """Verify RunGuard records scraped/skipped URL state, neutralizes skip text, and recovers missing URLs."""
+    from jobsearchagent.agent import parse_structured_jobs
+
+    # Non-http URLs like 'Not specified' must parse to empty string, never relative paths
+    parsed = parse_structured_jobs(
+        "1. **AI Engineer**\n"
+        "- **Company:** NovaLabs\n"
+        "- **Location:** Remote\n"
+        "- **URL:** Not specified\n"
+        "- **Match Score:** 80/100\n"
+        "- **Matched Skills:** Python\n"
+        "- **Missing Skills:** None\n"
+        "- **Reason:** Strong fit."
+    )
+    assert parsed[0]["url"] == ""
+
+    @tool
+    def firecrawl_scrape(url: str) -> str:
+        """Scrape job URL."""
+        if "expired" in url:
+            return (
+                "# **Scrape Rejected / Restricted (Skip This URL)**\n"
+                f"- **URL:** {url}\n"
+                "- **Reason:** Job posting closed on example.com\n"
+                "- **Next Step:** Skip."
+            )
+        return (
+            "# **Job Specification: AI Engineer**\n"
+            f"- **URL:** {url}\n"
+            "- **Company:** NovaLabs\n"
+            "- **Location:** Remote\n"
+            "- **Experience Required:** 1 year\n"
+            "- **Deterministic Match Score (Python Formula):** 80/100"
+        )
+
+    guard = RunGuard(target_jobs=1)
+    guarded = guard.wrap_tool(firecrawl_scrape)
+
+    skip_res = await guarded.ainvoke({"url": "https://example.com/jobs/expired"})
+    assert "dropped" not in skip_res.lower()
+    assert "Unavailable URL — skip it" in skip_res
+    assert len(guard.skipped_urls_state) == 1
+    assert guard.skipped_urls_state[0]["site"] == "example.com"
+
+    ok_res = await guarded.ainvoke({"url": "https://novalabs.ai/jobs/ai-eng"})
+    assert "1 valid jobs evaluated. Write your final answer now." in ok_res
+    assert "https://novalabs.ai/jobs/ai-eng" in guard.scraped_jobs_state
+
+    # Agent recovers missing URL from RunGuard state and builds shortfall note cleanly
+    agent = JobSearchAgent(enable_langfuse=False)
+    agent.runguard = guard
+    recovered = agent._sanitize_parsed_jobs(parsed)
+    assert recovered[0]["url"] == "https://novalabs.ai/jobs/ai-eng"
+
+    guard.requested_jobs = 3
+    note = agent._build_shortfall_note(1, budget_exceeded=False)
+    assert "Found 1 valid role(s) (requested 3)" in note
+    assert "example.com" in note

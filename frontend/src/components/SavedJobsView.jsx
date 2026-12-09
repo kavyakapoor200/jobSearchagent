@@ -141,9 +141,9 @@ export default function SavedJobsView({ jobsData, loading, onRefresh }) {
                   >
                     Match: {job.match_score}/100
                   </span>
-                  {job.url && (
+                  {/^https?:\/\//i.test((job.url || "").trim()) && (
                     <a
-                      href={job.url}
+                      href={job.url.trim()}
                       target="_blank"
                       rel="noreferrer"
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 hover:border-indigo-500 hover:text-indigo-300"

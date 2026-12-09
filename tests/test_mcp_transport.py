@@ -90,34 +90,58 @@ def test_normalize_tool_output_firecrawl_scrape_omits_raw_jd_tail(monkeypatch):
     assert "RAW_JD_FILLER_LINE" not in output
 
 
-def test_normalize_tool_output_search_returns_top_six_with_compact_summaries():
-    """Verify JSON search results include up to 6 compact items and remote is strict bool."""
+def test_normalize_tool_output_search_returns_top_ten_nested_and_filters_social():
+    """Verify nested data.web unwrapping, social noise filtering, top-10 cap, and strict bool."""
     import json
 
     schema = mcp_tools.JobsSearchInput.model_json_schema()
     assert schema["properties"]["remote"]["type"] == "boolean"
 
     long_desc = "X" * 250
-    payload = json.dumps(
+    web_items = [
         {
-            "results": [
-                {
-                    "title": f"AI Engineer {i}",
-                    "company": f"Corp{i}",
-                    "location": "Remote",
-                    "url": f"https://jobs.example.com/{i}",
-                    "description": long_desc,
-                }
-                for i in range(1, 9)
-            ]
+            "title": "Instagram Reel Noise",
+            "url": "https://www.instagram.com/reel/abc/",
+            "description": "Not a job",
         }
-    )
+    ] + [
+        {
+            "title": f"AI Engineer {i}",
+            "company": f"Corp{i}",
+            "location": "Remote",
+            "url": f"https://jobs.example.com/{i}",
+            "description": long_desc,
+        }
+        for i in range(1, 13)
+    ]
+    payload = json.dumps({"success": True, "data": {"web": web_items}})
 
-    output = mcp_tools.normalize_tool_output("jobs_search", payload)
-    assert "Found 6 relevant results:" in output
-    assert "6. AI Engineer 6 at Corp6" in output
-    assert "7. AI Engineer 7" not in output
+    output = mcp_tools.normalize_tool_output("firecrawl_search", payload)
+    assert "Found 10 relevant results:" in output
+    assert "10. AI Engineer 10 at Corp10" in output
+    assert "11. AI Engineer 11" not in output
+    assert "instagram.com" not in output
     assert ("X" * 121) not in output
+
+
+@pytest.mark.asyncio
+async def test_wrap_cached_tool_passes_limit_10_when_supported(tmp_path):
+    """Verify wrap_cached_tool injects limit=10 when upstream schema exposes 'limit'."""
+    from langchain_core.tools import tool
+
+    captured = {}
+
+    @tool
+    def firecrawl_search(query: str, limit: int = 5) -> str:
+        """Search web."""
+        captured["query"] = query
+        captured["limit"] = limit
+        return '{"results": [{"title": "AI Eng", "url": "https://jobs.example.com/1", "description": "Python"}]}'
+
+    wrapped = mcp_tools.wrap_cached_tool(firecrawl_search, fixtures_dir=tmp_path)
+    out = await wrapped.ainvoke({"query": "AI Engineer"})
+    assert captured["limit"] == 10
+    assert "https://jobs.example.com/1" in out
 
 
 def test_normalize_tool_output_extracts_direct_links_from_aggregator_scrape(monkeypatch):
@@ -296,6 +320,7 @@ def test_normalize_tool_output_option_a_merges_full_jd_regex_and_20b_semantic(mo
 
     assert llm_called is True
     assert "# **Job Specification: AI Data Engineer**" in output
+    assert "- **URL:** https://jobs.workable.com/view/abc" in output
     assert "- **Company:** Blue Machines AI" in output
     assert "- **Location:** Bengaluru" in output
     assert "- **Experience Required:** 1–2 years" in output  # from full-JD regex (picked smallest)

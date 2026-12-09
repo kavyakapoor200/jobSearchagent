@@ -463,7 +463,8 @@ export default function AgentWorkspace({
 
                 <div className="grid gap-4">
                   {structuredJobs.map((job, idx) => {
-                    const cleanUrl = (job.url || "").trim();
+                    const rawUrl = (job.url || "").trim();
+                    const cleanUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : "";
                     const isSaved = Boolean(cleanUrl && (savedUrlSet.has(cleanUrl) || justSavedUrls[cleanUrl]));
                     const isSaving = Boolean(cleanUrl && savingUrls[cleanUrl]);
                     const hasScore = job.match_score !== null && job.match_score !== undefined;
@@ -501,12 +502,9 @@ export default function AgentWorkspace({
                                 </span>
                               )}
                               {job.experience && (
-                                <span
-                                  title="Required Experience"
-                                  className="inline-flex items-center gap-1"
-                                >
-                                  <Briefcase className="h-3.5 w-3.5 text-slate-500" />
-                                  Exp: {job.experience}
+                                <span className="inline-flex items-center gap-1">
+                                  <Clock className="h-3.5 w-3.5 text-slate-500" />
+                                  {job.experience}
                                 </span>
                               )}
                             </div>
@@ -530,11 +528,10 @@ export default function AgentWorkspace({
                                 type="button"
                                 disabled={isSaved || isSaving}
                                 onClick={() => handleSaveJobCard(job)}
-                                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-                                  isSaved
-                                    ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                                    : "bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-60"
-                                }`}
+                                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${isSaved
+                                  ? "border border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  : "bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-60"
+                                  }`}
                               >
                                 {isSaving ? (
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" />

@@ -16,6 +16,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 import groq
@@ -106,7 +107,7 @@ def build_system_prompt(
         "     * If the user asks to check saved jobs, use `read_saved_jobs`.\n"
         "     * If the user asks to find, evaluate and save, perform the pipeline: search -> scrape top candidate -> match -> save if score >= 60.\n"
         "     * SOURCE & LOCATION DIVERSITY: Value and search direct company career pages (`/careers`, Greenhouse, Lever, Workable, Ashby) as well as major job boards so the candidate gets strong options. Unless the user explicitly names another city, search using the candidate's Preferred Locations and skip On-site roles in unrelated cities.\n"
-        "     * RESTRICTED / EXPIRED PAGES: During job discovery, if `firecrawl_scrape` fails or returns `Scrape Rejected / Restricted` (expired, closed, blocked, or unsupported), DROP that URL completely (do NOT score it, do NOT output a job card for it, do NOT save it) and move on to the next candidate URL.\n"
+        "     * RESTRICTED / EXPIRED PAGES: If `firecrawl_scrape` returns an unavailable URL notice, skip it quietly and evaluate the next candidate URL, or finish with the valid jobs already found (never score or output a job card for an unavailable URL).\n"
         "     * NEVER treat a search-results or category listing page (e.g. `ziprecruiter.com/Jobs/...`, `indeed.com/q-...`, `linkedin.com/jobs/search`, `glassdoor.com/...-SRCH`) as an individual job to score or save. If scraping a listing page returns `Direct Job Postings Found Inside`, scrape those direct job URLs instead.\n"
         "     * For requests outside job search (stories, weather, general questions, creative writing), politely say that you only help with job search, write no content, and call no tools.\n\n"
         "2. MATCH STEP (Reasoning):\n"
@@ -129,7 +130,7 @@ def build_system_prompt(
         "   - If a page cannot be read, mark the job as unknown instead of guessing.\n"
         "   - NEVER call `firecrawl_scrape` on the same URL more than once in a run.\n"
         "   - When evaluating multiple job URLs, batch `firecrawl_scrape` calls 2-3 URLs at a time in parallel instead of scraping one-by-one.\n"
-        "   - If fewer than the requested number of roles are found (either due to step budget or because sites restricted scraping / postings expired), present the valid evaluated roles found and honestly state in a brief intro note how many were found and which sites restricted access or had expired postings.\n"
+        "   - If fewer than the requested number of roles are found after thorough search batches, present the valid evaluated roles found rather than looping past the step budget.\n"
         "   - Be concise and targeted. Fulfill the user request with minimal tool calls.\n\n"
         "5. SCOPE RESTRICTION:\n"
         "   - For any requests outside job search (stories, weather, general questions, creative writing), politely say you only help with job search, write no content, and call no tools.\n\n"
@@ -244,6 +245,8 @@ class RunGuard:
         self.cache: Dict[str, Any] = {}
         self.call_history: List[Dict[str, Any]] = []
         self.token_window: List[tuple[float, int]] = []
+        self.scraped_jobs_state: Dict[str, Dict[str, Any]] = {}
+        self.skipped_urls_state: List[Dict[str, str]] = []
         self.dedup_hits = 0
         self.tpm_cooldowns = 0
 
@@ -261,6 +264,8 @@ class RunGuard:
         """Clear cache, call history, and per-run guardrail counters before execution."""
         self.cache.clear()
         self.call_history.clear()
+        self.scraped_jobs_state.clear()
+        self.skipped_urls_state.clear()
         self.processed_jobs_count = 0
         self.search_calls_count = 0
         self.dedup_hits = 0
@@ -404,11 +409,69 @@ class RunGuard:
                 status_message=f"Blocked extra {tool_name} after reaching {self.max_search_calls} searches",
             )
             return (
-                f"RunGuard: Search cap reached ({self.search_calls_count}/{self.max_search_calls} searches executed). "
-                "Stop searching now and immediately scrape/evaluate the best candidate URLs already collected."
+                f"RunGuard: Search cap reached ({self.search_calls_count}/{self.max_search_calls}). "
+                "Do not search again; finish with the URLs already collected."
             )
         self.search_calls_count += 1
         return None
+
+    def _record_scrape_outcome(self, kwargs: Dict[str, Any], result: Any) -> Any:
+        """Track valid scraped jobs and skipped URLs in Python state; return neutral next-action text."""
+        text = str(result or "")
+        url = str(kwargs.get("url") or "").strip()
+
+        if text.startswith("# **Scrape Rejected / Restricted"):
+            reason = "Restricted or unavailable"
+            for ln in text.splitlines():
+                if ln.startswith("- **Reason:**"):
+                    reason = ln.split(":**", 1)[-1].strip()
+                    break
+            host = urlparse(url).netloc if _is_valid_http_url(url) else ""
+            if url and not any(entry.get("url") == url for entry in self.skipped_urls_state):
+                self.skipped_urls_state.append({"url": url, "site": host, "reason": reason})
+            logger.info("RunGuard: Skipped unavailable URL %s (%s)", url, reason)
+            return "Unavailable URL — skip it and evaluate the next candidate URL, or write your final answer with the valid jobs already found."
+
+        if text.startswith("# **Job Specification:"):
+            spec_url = url
+            title = ""
+            company = ""
+            location = ""
+            experience = ""
+            score: Optional[int] = None
+            for ln in text.splitlines():
+                if ln.startswith("# **Job Specification:"):
+                    title = ln.split(":", 1)[-1].strip("* ").strip()
+                elif ln.startswith("- **URL:**"):
+                    spec_url = _extract_first_url(ln) or spec_url
+                elif ln.startswith("- **Company:**"):
+                    company = ln.split(":**", 1)[-1].strip()
+                elif ln.startswith("- **Location:**"):
+                    location = ln.split(":**", 1)[-1].strip()
+                elif ln.startswith("- **Experience Required:**"):
+                    experience = ln.split(":**", 1)[-1].strip()
+                elif ln.startswith("- **Deterministic Match Score"):
+                    score = _parse_score_value(ln)
+
+            if _is_valid_http_url(spec_url):
+                self.scraped_jobs_state[spec_url] = {
+                    "url": spec_url,
+                    "title": title,
+                    "company": company,
+                    "location": location,
+                    "experience": experience,
+                    "match_score": score,
+                }
+            if (
+                len(self.scraped_jobs_state) >= self.capped_jobs
+                and "Write your final answer now" not in text
+            ):
+                return (
+                    f"{text}\n- **Next Step:** {len(self.scraped_jobs_state)} valid jobs evaluated. "
+                    "Write your final answer now."
+                )
+
+        return result
 
     def wrap_tool(self, tool: BaseTool) -> BaseTool:
         """Wrap a tool with deduplication caching, token pacing, and native LangGraph HITL interrupts."""
@@ -446,6 +509,9 @@ class RunGuard:
             else:
                 result = await tool.ainvoke(kwargs)
 
+            if tool.name == "firecrawl_scrape":
+                result = self._record_scrape_outcome(kwargs, result)
+
             self.store_result(tool.name, kwargs, result)
             self.record_tokens(len(str(result)) // 4)
             if tool.name in ("jobs_search", "firecrawl_search", "save_job_to_csv"):
@@ -479,6 +545,9 @@ class RunGuard:
                 result = asyncio.run(orig_coroutine(**kwargs))
             else:
                 result = tool.invoke(kwargs)
+
+            if tool.name == "firecrawl_scrape":
+                result = self._record_scrape_outcome(kwargs, result)
 
             self.store_result(tool.name, kwargs, result)
             self.record_tokens(len(str(result)) // 4)
@@ -562,6 +631,15 @@ def _extract_first_url(text: str) -> str:
     return m.group(0).rstrip(".,;") if m else ""
 
 
+def _is_valid_http_url(url: str) -> bool:
+    """Return True only for absolute http/https URLs with a valid hostname."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
 def parse_structured_jobs(answer: str) -> List[Dict[str, Any]]:
     """Extract structured job cards from numbered Markdown blocks or pipe tables."""
     text = (answer or "").strip()
@@ -613,7 +691,7 @@ def parse_structured_jobs(answer: str) -> List[Dict[str, Any]]:
                 elif key in ("location", "city"):
                     item["location"] = _clean_md_text(val)
                 elif key in ("url", "link", "apply", "apply link"):
-                    item["url"] = _extract_first_url(val) or _clean_md_text(val)
+                    item["url"] = _extract_first_url(val)
                 elif "experience" in key:
                     item["experience"] = _clean_md_text(val)
                 elif "score" in key:
@@ -1000,25 +1078,60 @@ class JobSearchAgent:
                     })
         return tool_calls
 
+    def _recover_url_from_state(self, title: str, company: str) -> str:
+        """Look up a scraped http/https URL from RunGuard state by title/company if LLM omitted it."""
+        if not self.runguard.scraped_jobs_state:
+            return ""
+        t_low = (title or "").strip().lower()
+        c_low = (company or "").strip().lower()
+        for url, meta in self.runguard.scraped_jobs_state.items():
+            m_title = (meta.get("title") or "").strip().lower()
+            m_comp = (meta.get("company") or "").strip().lower()
+            if t_low and m_title and (t_low in m_title or m_title in t_low):
+                if not c_low or not m_comp or (c_low in m_comp or m_comp in c_low):
+                    return url
+        return ""
+
+    def _build_shortfall_note(self, found_count: int, *, budget_exceeded: bool = False) -> str:
+        """Build an honest user-facing note in Python when fewer than requested jobs were found."""
+        requested = self.runguard.requested_jobs
+        skipped = self.runguard.skipped_urls_state
+        if found_count >= requested or (not skipped and not budget_exceeded):
+            return ""
+        parts = [f"Found {found_count} valid role(s) (requested {requested})"]
+        if skipped:
+            sites = sorted({entry.get("site") or "external site" for entry in skipped})
+            parts.append(f"{len(skipped)} URL(s) skipped due to unavailable/restricted pages ({', '.join(sites[:3])})")
+        if budget_exceeded:
+            parts.append("step budget reached for remaining")
+        return f"> Note: {'; '.join(parts)}."
+
     def _sanitize_parsed_jobs(self, jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Remove any candidate profile skills mistakenly placed into missing_skills."""
+        """Validate URLs (recovering from RunGuard state if needed) and strip candidate skills from gaps."""
         if not jobs:
             return jobs
         profile_data = load_user_profile(profile_path=self.profile_path)
         candidate_skills = profile_data.get("skills", []) or []
         target_roles = profile_data.get("target_roles", []) or []
-        if not candidate_skills and not target_roles:
-            return jobs
 
         sanitized: List[Dict[str, Any]] = []
         for job in jobs:
             clean_job = dict(job)
-            clean_job["missing_skills"] = filter_missing_skills(
-                clean_job.get("missing_skills", []),
-                candidate_skills=candidate_skills,
-                target_roles=target_roles,
-                matched_skills=clean_job.get("matched_skills", []),
-            )
+            raw_url = str(clean_job.get("url") or "").strip()
+            if not _is_valid_http_url(raw_url):
+                recovered = self._recover_url_from_state(
+                    str(clean_job.get("title") or ""),
+                    str(clean_job.get("company") or ""),
+                )
+                clean_job["url"] = recovered if _is_valid_http_url(recovered) else ""
+
+            if candidate_skills or target_roles:
+                clean_job["missing_skills"] = filter_missing_skills(
+                    clean_job.get("missing_skills", []),
+                    candidate_skills=candidate_skills,
+                    target_roles=target_roles,
+                    matched_skills=clean_job.get("matched_skills", []),
+                )
             if not str(clean_job.get("reason") or "").strip():
                 matched_cnt = len(clean_job.get("matched_skills") or [])
                 missing_cnt = len(clean_job.get("missing_skills") or [])
@@ -1079,9 +1192,15 @@ class JobSearchAgent:
             budget_exceeded=False,
         )
 
+        parsed_jobs = self._sanitize_parsed_jobs(parse_structured_jobs(final_answer))
+        shortfall_note = self._build_shortfall_note(len(parsed_jobs), budget_exceeded=False)
+        if shortfall_note:
+            final_answer = f"{shortfall_note}\n\n{final_answer}" if final_answer else shortfall_note
+
         return {
             "answer": final_answer,
-            "jobs": self._sanitize_parsed_jobs(parse_structured_jobs(final_answer)),
+            "jobs": parsed_jobs,
+            "skipped_urls": list(self.runguard.skipped_urls_state),
             "tool_calls": tool_calls,
             "message_count": len(messages),
             "thread_id": active_thread_id,
@@ -1149,11 +1268,12 @@ class JobSearchAgent:
                 )
                 recovered_text = str(getattr(summary_msg, "content", "") or "").strip()
                 if recovered_text:
-                    final_answer = (
-                        f"> Note: Step budget reached — showing the best results gathered so far.\n\n"
-                        f"{recovered_text}"
-                    )
                     recovered_jobs = self._sanitize_parsed_jobs(parse_structured_jobs(recovered_text))
+                    shortfall_note = (
+                        self._build_shortfall_note(len(recovered_jobs), budget_exceeded=True)
+                        or "> Note: Step budget reached — showing the best results gathered so far."
+                    )
+                    final_answer = f"{shortfall_note}\n\n{recovered_text}"
             except Exception as sum_exc:
                 logger.warning("Partial budget recovery summary failed: %s", sum_exc)
 
@@ -1167,6 +1287,7 @@ class JobSearchAgent:
         return {
             "answer": final_answer,
             "jobs": recovered_jobs,
+            "skipped_urls": list(self.runguard.skipped_urls_state),
             "tool_calls": tool_calls,
             "message_count": len(messages) or steps_budget * 2,
             "budget_exceeded": True,
