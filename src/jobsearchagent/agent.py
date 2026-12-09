@@ -1189,9 +1189,18 @@ class JobSearchAgent:
         self.runguard.configure_query(target_jobs=req_jobs)
         self.runguard.reset()
 
+        effective_question = question
+        if target_jobs is not None and target_jobs > 0:
+            effective_question = (
+                f"{question}\n\n"
+                f"[TARGET JOBS OVERRIDE: The user explicitly set Target Jobs = {target_jobs}. "
+                f"Find, evaluate, and return {target_jobs} matching roles, overriding any singular phrasing "
+                f"or different count in the prompt above (stop earlier only if fewer roles exist).]"
+            )
+
         active_thread_id = thread_id or f"run-{uuid.uuid4().hex[:8]}"
         steps_budget = max_steps or self.explicit_max_iterations or self.runguard.max_steps
-        inputs = {"messages": [HumanMessage(content=question)]}
+        inputs = {"messages": [HumanMessage(content=effective_question)]}
         config, handler = self._build_run_config(
             active_thread_id=active_thread_id,
             steps_budget=steps_budget,
@@ -1205,7 +1214,7 @@ class JobSearchAgent:
             # Handle recursion budget exhaustion gracefully with partial checkpoint recovery
             if "recursion" in str(exc).lower():
                 return await self._recover_partial_result_on_budget(
-                    question=question,
+                    question=effective_question,
                     config=config,
                     active_thread_id=active_thread_id,
                     steps_budget=steps_budget,

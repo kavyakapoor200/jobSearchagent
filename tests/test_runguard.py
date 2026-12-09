@@ -510,3 +510,27 @@ def test_agent_sanitize_parsed_jobs_strips_candidate_skills(tmp_path):
         ]
     )
     assert cleaned[0]["missing_skills"] == ["Kubernetes"]
+
+
+@pytest.mark.asyncio
+async def test_arun_target_jobs_overrides_prompt():
+    """Verify explicit target_jobs injects override instructions into the agent HumanMessage."""
+    from langchain_core.messages import AIMessage
+
+    agent = JobSearchAgent(enable_langfuse=False)
+    captured_inputs = {}
+
+    async def fake_ainvoke(inputs, config=None):
+        captured_inputs.update(inputs)
+        return {"messages": [AIMessage(content="Found 3 matching roles.")]}
+
+    mock_graph = MagicMock()
+    mock_graph.ainvoke = fake_ainvoke
+    agent._graph = mock_graph
+
+    await agent.arun("Find AI Engineer role in delhi", target_jobs=3)
+
+    sent_msg = captured_inputs["messages"][0].content
+    assert "Target Jobs = 3" in sent_msg
+    assert "return 3 matching roles" in sent_msg
+    assert agent.runguard.requested_jobs == 3
