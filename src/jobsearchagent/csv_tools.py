@@ -307,6 +307,29 @@ class CSVJobStore:
             "saved_row": dict(zip(CSV_COLUMNS, row)),
         }
 
+    def delete_job(self, url: str) -> Dict[str, Any]:
+        """Remove a saved job row matching the given URL from the CSV."""
+        clean_url = (url or "").strip()
+        if not clean_url or not self.csv_path.exists():
+            return {"status": "not_found", "message": f"URL '{clean_url}' not found."}
+
+        rows = self.read_saved_jobs()
+        kept_rows = [r for r in rows if (r.get("url") or "").strip() != clean_url]
+        if len(kept_rows) == len(rows):
+            return {"status": "not_found", "message": f"URL '{clean_url}' not found."}
+
+        with open(self.csv_path, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(CSV_COLUMNS)
+            for row_dict in kept_rows:
+                writer.writerow([row_dict.get(col, "") for col in CSV_COLUMNS])
+
+        return {
+            "status": "deleted",
+            "deleted_url": clean_url,
+            "remaining": len(kept_rows),
+        }
+
 
 # Global store instance (can be swapped during tests to test_jobs.csv)
 _ACTIVE_STORE = CSVJobStore()

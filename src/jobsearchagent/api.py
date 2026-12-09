@@ -765,6 +765,17 @@ def create_app(
             profile=_load_ws_profile(ws),
         )
 
+    @app.delete("/api/jobs")
+    async def delete_saved_job(url: str, request: Request) -> Dict[str, Any]:
+        """Delete a saved job row by URL from the active workspace's CSV shortlist."""
+        ws = _resolve_workspace(request)
+        assert ws is not None
+        store = CSVJobStore(csv_path=ws.csv_path)
+        res = store.delete_job(url)
+        if res.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=res.get("message", "Job not found."))
+        return res
+
     @app.get("/api/jobs/export")
     async def export_jobs_csv(request: Request) -> FileResponse:
         ws = _resolve_workspace(request)

@@ -6,12 +6,27 @@ import {
   MapPin,
   RefreshCw,
   Search,
+  Trash2,
 } from "lucide-react";
 import { api } from "../api";
 
 export default function SavedJobsView({ jobsData, loading, onRefresh }) {
   const [filterText, setFilterText] = useState("");
+  const [deletingUrl, setDeletingUrl] = useState("");
   const jobs = jobsData?.jobs || [];
+
+  const handleDelete = async (url) => {
+    if (!url || deletingUrl) return;
+    setDeletingUrl(url);
+    try {
+      await api.deleteJob(url);
+      if (onRefresh) await onRefresh();
+    } catch {
+      // keep existing state on transient errors
+    } finally {
+      setDeletingUrl("");
+    }
+  };
 
   const filteredJobs = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -136,6 +151,18 @@ export default function SavedJobsView({ jobsData, loading, onRefresh }) {
                       Apply
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
+                  )}
+                  {job.url && (
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(job.url)}
+                      disabled={deletingUrl === job.url}
+                      title="Delete saved job"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300 transition hover:border-rose-500/60 hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Delete
+                    </button>
                   )}
                 </div>
               </div>

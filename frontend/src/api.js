@@ -69,6 +69,10 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  deleteJob: (url) =>
+    request(`/api/jobs?url=${encodeURIComponent(url)}`, {
+      method: "DELETE",
+    }),
   getExportCsvUrl: () => `${API_BASE}/api/jobs/export`,
   runAgent: (payload) =>
     request("/api/agent/run", {

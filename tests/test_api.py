@@ -565,3 +565,49 @@ def test_auto_save_skips_aggregator_urls_and_sanitizes_missing_skills(monkeypatc
     assert "https://uk.indeed.com/q-junior-llm-engineer-l-remote-jobs.html" not in urls
     assert saved["jobs"][0]["missing_skills"] == "Rust"
     assert saved["jobs"][1]["missing_skills"] == "Kubernetes"
+
+
+def test_delete_saved_job_endpoint(monkeypatch, tmp_path):
+    """Verify DELETE /api/jobs removes the specified job URL from jobs.csv and returns 404 when absent."""
+    csv_path = tmp_path / "delete_jobs.csv"
+    monkeypatch.setenv("JOB_CSV_PATH", str(csv_path))
+
+    store = CSVJobStore(csv_path=csv_path)
+    store.save_job(
+        url="https://uk.indeed.com/q-junior-llm-engineer-l-remote-jobs.html",
+        title="Junior LLM Engineer",
+        company="Indeed",
+        location="Remote",
+        match_score=78,
+        matched_skills=["LLM"],
+        missing_skills=[],
+        reason="Old row",
+    )
+    store.save_job(
+        url="https://applyx.in/jobs/10719",
+        title="Junior AI Engineer",
+        company="Luxoft",
+        location="Chennai",
+        match_score=70,
+        matched_skills=["AI"],
+        missing_skills=[],
+        reason="Keep row",
+    )
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", require_auth=False)
+    client = TestClient(app)
+
+    del_res = client.delete(
+        "/api/jobs",
+        params={"url": "https://uk.indeed.com/q-junior-llm-engineer-l-remote-jobs.html"},
+    )
+    assert del_res.status_code == 200
+    assert del_res.json()["status"] == "deleted"
+    assert del_res.json()["remaining"] == 1
+
+    listed = client.get("/api/jobs").json()
+    assert listed["total"] == 1
+    assert listed["jobs"][0]["url"] == "https://applyx.in/jobs/10719"
+
+    missing_res = client.delete("/api/jobs", params={"url": "https://example.com/nonexistent"})
+    assert missing_res.status_code == 404
