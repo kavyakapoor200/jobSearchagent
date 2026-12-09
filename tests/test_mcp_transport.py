@@ -259,16 +259,23 @@ def test_compute_deterministic_job_score_formula_and_edge_cases():
     assert perfect["missing_skills"] == []
 
 
-def test_normalize_tool_output_regex_first_skips_20b_on_long_jd(monkeypatch):
-    """Verify full-JD regex extracts bottom-of-page exp/skills without calling 20B and picks smallest exp."""
+def test_normalize_tool_output_option_a_merges_full_jd_regex_and_20b_semantic(monkeypatch):
+    """Verify Option A runs both full-JD regex and 20B, preserves bottom-of-page exp, and dedupes skills."""
     llm_called = False
 
-    def fail_if_called(_text):
+    def fake_20b(_text):
         nonlocal llm_called
         llm_called = True
-        return None
+        return mcp_tools.ParsedJobDetails(
+            title="AI Data Engineer",
+            company="Blue Machines AI",
+            location="Bengaluru",
+            experience_years=None,  # simulates 20B missing exp below trim window
+            required_skills=["python", "Speech-signal processing", "Indic text normalization"],
+            summary="Build speech and Indic language data pipelines.",
+        )
 
-    monkeypatch.setattr(mcp_tools, "extract_job_details_llm", fail_if_called)
+    monkeypatch.setattr(mcp_tools, "extract_job_details_llm", fake_20b)
 
     long_intro = "We are building next-generation voice AI systems.\n" * 160  # > 7,500 chars
     raw_jd = (
@@ -287,16 +294,42 @@ def test_normalize_tool_output_regex_first_skips_20b_on_long_jd(monkeypatch):
         source_url="https://jobs.workable.com/view/abc",
     )
 
-    assert llm_called is False
+    assert llm_called is True
     assert "# **Job Specification: AI Data Engineer**" in output
     assert "- **Company:** Blue Machines AI" in output
     assert "- **Location:** Bengaluru" in output
-    assert "- **Experience Required:** 1–2 years" in output  # picked smallest (1-2 vs 3+)
-    assert "Python" in output
-    assert "FastAPI" in output
-    assert "LangChain" in output
-    assert "Docker" in output
+    assert "- **Experience Required:** 1–2 years" in output  # from full-JD regex (picked smallest)
+    assert "Speech-signal processing" in output  # semantic from 20B
+    assert "FastAPI" in output  # regex from bottom of JD
     assert "C++" in output
+    assert "Build speech and Indic language data pipelines." in output
+    # Python and python should dedupe to single entry
+    skills_line = [ln for ln in output.splitlines() if ln.startswith("- **Required Technical Skills:**")][0]
+    assert skills_line.lower().count("python") == 1
+
+
+@pytest.mark.asyncio
+async def test_scrape_rejects_expired_or_restricted_pages_without_caching(tmp_path):
+    """Verify expired/restricted scrapes return Skip directive and are not written to fixture cache."""
+    from langchain_core.tools import tool
+
+    @tool
+    def firecrawl_scrape(url: str) -> str:
+        """Scrape URL."""
+        if "expired" in url:
+            return "Sorry, this job is no longer accepting applications."
+        raise RuntimeError("Firecrawl can't scrape this site because it is currently not supported.")
+
+    wrapped = mcp_tools.wrap_cached_tool(firecrawl_scrape, fixtures_dir=tmp_path)
+
+    res1 = await wrapped.ainvoke({"url": "https://example.com/jobs/expired-role"})
+    assert "Scrape Rejected / Restricted (Skip This URL)" in res1
+    assert "no longer accepting applications" in res1.lower()
+
+    res2 = await wrapped.ainvoke({"url": "https://www.linkedin.com/jobs/view/123"})
+    assert "Scrape Rejected / Restricted (Skip This URL)" in res2
+    assert "currently not supported" in res2.lower()
+    assert list(tmp_path.glob("*.json")) == []
 
 
 def test_extract_experience_freshers_and_seniority():

@@ -504,6 +504,7 @@ def test_agent_sanitize_parsed_jobs_strips_candidate_skills(tmp_path):
                     "AWS",
                     "CI/CD",
                     "Prometheus",
+                    "Not specified (job posting does not enumerate required technical skills)",
                     "Kubernetes",
                 ],
             }

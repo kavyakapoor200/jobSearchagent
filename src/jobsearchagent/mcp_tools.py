@@ -28,6 +28,8 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from pydantic import BaseModel, Field
 
 from jobsearchagent.csv_tools import (
+    _normalize_skill_token,
+    _split_skill_items,
     compute_deterministic_job_score,
     is_aggregator_search_url,
 )
@@ -475,10 +477,12 @@ def extract_job_details_llm(cleaned_markdown: str) -> Optional[ParsedJobDetails]
                     invoke_config = {"callbacks": [handler]} if handler is not None else None
                     parsed = extractor.invoke(
                         "Extract structured job specifications from this job posting. "
-                        "Include technical skills mentioned both in bullet lists and inside prose paragraphs "
-                        "(e.g. containerized microservices -> Docker, vector retrieval pipelines -> RAG, "
-                        "RESTful web services -> REST APIs). Set is_aggregator_page=True only if the text "
-                        "is a search-results list of many unrelated jobs rather than one specific role:\n\n"
+                        "Include concrete technical skills, tools, frameworks, and specialized domains "
+                        "mentioned in bullet lists or prose paragraphs (e.g. containerized microservices -> Docker, "
+                        "vector retrieval pipelines -> RAG, RESTful web services -> REST APIs). "
+                        "DO NOT include soft/vague phrases like 'reliability', 'performance optimization', "
+                        "'production-ready AI', 'communication', or 'best practices'. "
+                        "Set is_aggregator_page=True only if the text is a search-results list of many unrelated jobs:\n\n"
                         f"{snippet}",
                         config=invoke_config,
                     )
@@ -604,6 +608,79 @@ def _extract_direct_job_links_from_markdown(
     return [(label, url) for _, label, url in candidates[:limit]]
 
 
+_REJECT_SCRAPE_PREFIX = "# **Scrape Rejected / Restricted"
+
+_UNAVAILABLE_OR_BLOCKED_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Site unsupported or blocked by scraper",
+        re.compile(r"(?:firecrawl\s+can't\s+scrape\s+this\s+site|currently\s+not\s+supported)", re.IGNORECASE),
+    ),
+    (
+        "Job posting closed or no longer accepting applications",
+        re.compile(
+            r"(?:no\s+longer\s+accepting\s+applications|this\s+job\s+(?:is\s+no\s+longer\s+available|has\s+expired)|"
+            r"job\s+(?:has\s+expired|no\s+longer\s+exists|is\s+closed)|position\s+has\s+been\s+filled|"
+            r"application\s+window\s+(?:has\s+)?closed)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Page not found (404)",
+        re.compile(r"(?:\b404\s+not\s+found\b|\berror\s+404\b|\bpage\s+not\s+found\b)", re.IGNORECASE),
+    ),
+    (
+        "Anti-bot / access restriction or login wall",
+        re.compile(
+            r"(?:\b403\s+forbidden\b|\b401\s+unauthorized\b|\baccess\s+denied\b|"
+            r"verify\s+you\s+are\s+human|please\s+complete\s+the\s+security\s+check|"
+            r"enable\s+javascript\s+and\s+cookies|attention\s+required!\s*\|\s*cloudflare|"
+            r"sign\s+in\s+to\s+view\s+(?:more|full|this\s+job)|join\s+now\s+to\s+see)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _detect_unavailable_or_blocked_jd(raw_text: str) -> Optional[str]:
+    """Detect expired postings, scraper restrictions, 404s, or login/anti-bot walls."""
+    head = (raw_text or "")[:3500]
+    for reason, pat in _UNAVAILABLE_OR_BLOCKED_PATTERNS:
+        if pat.search(head):
+            return reason
+    return None
+
+
+def _format_scrape_rejected(source_url: str, reason: str) -> str:
+    """Return an explicit auto-reject directive when a URL is blocked, restricted, or expired."""
+    host = urlparse(source_url).netloc if source_url else ""
+    site_note = f" on {host}" if host else ""
+    return "\n".join(
+        [
+            f"{_REJECT_SCRAPE_PREFIX} (Skip This URL)**",
+            f"- **URL:** {source_url or 'Unknown'}",
+            f"- **Reason:** {reason}{site_note}",
+            (
+                "- **Action:** Auto-reject and skip this URL completely (do NOT score it, do NOT output a job card "
+                "for it, and do NOT save it). Move on to the next candidate URL, and if fewer than requested roles "
+                "are found at the end, briefly mention this restriction/unavailability in your summary."
+            ),
+        ]
+    )
+
+
+def _merge_skills_deduped(llm_skills: List[str], regex_skills: List[str]) -> List[str]:
+    """Merge regex + 20B extracted skills while deduplicating by normalized token and filtering placeholders."""
+    merged: List[str] = []
+    seen: set[str] = set()
+    for skill in _split_skill_items([*regex_skills, *llm_skills]):
+        norm = _normalize_skill_token(skill)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        merged.append(skill)
+    return merged
+
+
 def _load_profile_for_match(profile_path: Optional[Path | str] = None) -> Optional[Dict[str, Any]]:
     """Load candidate profile only when explicitly configured via profile_path or JOB_PROFILE_PATH."""
     raw = str(profile_path) if profile_path is not None else os.getenv("JOB_PROFILE_PATH", "").strip()
@@ -629,7 +706,7 @@ def normalize_tool_output(
     """Normalize and trim tool outputs to keep token usage well within Groq rate limits."""
     text = raw_str
 
-    if text.startswith("# **Aggregator / Search Listing Page"):
+    if text.startswith("# **Aggregator / Search Listing Page") or text.startswith(_REJECT_SCRAPE_PREFIX):
         return text
 
     # Extract inner text if wrapped in MCP Content blocks
@@ -691,13 +768,17 @@ def normalize_tool_output(
     clean_text = noise_trimmed[:6000] if tool_name == "firecrawl_scrape" else text[:5500]
 
     if tool_name == "firecrawl_scrape":
+        blocked_reason = _detect_unavailable_or_blocked_jd(text)
+        if blocked_reason:
+            return _format_scrape_rejected(source_url, blocked_reason)
+
         url_is_aggregator = is_aggregator_search_url(source_url)
         # Stage 1.5: Full-JD deterministic regex extraction BEFORE truncation (0 LLM tokens)
         det = extract_job_details_regex(text)
 
-        # Call 20B LLM only as fallback when regex found no skills or no title
+        # Option A (Always Hybrid): run 20B on noise-trimmed JD for semantic skills + summary
         llm_parsed: Optional[ParsedJobDetails] = None
-        if not url_is_aggregator and (not det.required_skills or not det.title):
+        if not url_is_aggregator:
             llm_parsed = extract_job_details_llm(noise_trimmed)
 
         if url_is_aggregator or (llm_parsed is not None and llm_parsed.is_aggregator_page):
@@ -715,20 +796,20 @@ def normalize_tool_output(
                 lines.append("- **Next Step:** No direct individual job links were exposed on this listing page. Search for or scrape a direct job posting URL instead.")
             return "\n".join(lines)
 
-        # Merge regex (full-JD) and optional 20B fallback facts
+        # Merge full-JD regex facts with 20B semantic skills & summary
         if llm_parsed is not None and llm_parsed.title:
-            merged_skills = list(dict.fromkeys([*(llm_parsed.required_skills or []), *det.required_skills]))
+            merged_skills = _merge_skills_deduped(llm_parsed.required_skills or [], det.required_skills)
             parsed = ParsedJobDetails(
                 title=llm_parsed.title or det.title,
                 company=llm_parsed.company or det.company,
                 location=llm_parsed.location or det.location,
                 experience_years=(
-                    llm_parsed.experience_years if llm_parsed.experience_years is not None else det.experience_years
+                    det.experience_years if det.experience_years is not None else llm_parsed.experience_years
                 ),
                 experience_max_years=(
-                    llm_parsed.experience_max_years
-                    if llm_parsed.experience_max_years is not None
-                    else det.experience_max_years
+                    det.experience_max_years
+                    if det.experience_max_years is not None
+                    else llm_parsed.experience_max_years
                 ),
                 experience_level=llm_parsed.experience_level or det.experience_level,
                 required_skills=merged_skills,
@@ -820,7 +901,12 @@ def wrap_cached_tool(
             )
 
         print(f"  [CACHE MISS] Calling live tool {tool.name}...")
-        raw_result = await tool.ainvoke(kwargs)
+        try:
+            raw_result = await tool.ainvoke(kwargs)
+        except Exception as exc:
+            if tool.name == "firecrawl_scrape":
+                return _format_scrape_rejected(source_url, str(exc))
+            raise
         raw_result_str = str(raw_result)
 
         # Normalize and trim to prevent token limits
@@ -831,11 +917,12 @@ def wrap_cached_tool(
             profile_path=profile_path,
         )
 
-        cache_file.write_text(
-            json.dumps({"tool": tool.name, "args": kwargs, "result": normalized_result}, indent=2),
-            encoding="utf-8",
-        )
-        print(f"  [CACHE SAVED] Saved to: {cache_file.name}")
+        if not normalized_result.startswith(_REJECT_SCRAPE_PREFIX):
+            cache_file.write_text(
+                json.dumps({"tool": tool.name, "args": kwargs, "result": normalized_result}, indent=2),
+                encoding="utf-8",
+            )
+            print(f"  [CACHE SAVED] Saved to: {cache_file.name}")
         return normalized_result
 
     def _run(**kwargs: Any) -> str:

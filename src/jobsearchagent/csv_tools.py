@@ -33,7 +33,22 @@ CSV_COLUMNS = [
 DEFAULT_CSV_PATH = Path("jobs.csv")
 SAVE_THRESHOLD = 60
 
-_EMPTY_SKILL_TOKENS = {"", "none", "n/a", "na", "none listed", "none explicitly listed", "-"}
+_EMPTY_SKILL_TOKENS = {"", "none", "n/a", "na", "none listed", "none explicitly listed", "-", "not specified", "unknown"}
+_EMPTY_SKILL_PREFIXES = (
+    "none (",
+    "none -",
+    "no required",
+    "not specified",
+    "n/a",
+    "unknown",
+    "unavailable",
+)
+
+
+def _is_empty_skill_placeholder(item: str) -> bool:
+    low = item.strip().lower()
+    return low in _EMPTY_SKILL_TOKENS or low.startswith(_EMPTY_SKILL_PREFIXES)
+
 
 # Canonical equivalence groups: if candidate holds any trigger token (from skills or target_roles),
 # all covered tokens are considered satisfied for deterministic skill matching.
@@ -68,7 +83,7 @@ def _split_skill_items(skills: List[str] | str | None) -> List[str]:
         raw_items = [part.strip() for part in skills.split(",")]
     else:
         raw_items = [str(part).strip() for part in skills]
-    return [item for item in raw_items if item and item.lower() not in _EMPTY_SKILL_TOKENS]
+    return [item for item in raw_items if item and not _is_empty_skill_placeholder(item)]
 
 
 def _build_covered_skill_tokens(
