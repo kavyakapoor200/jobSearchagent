@@ -680,6 +680,53 @@ def _is_social_noise_url(url: str) -> bool:
     return any(domain in host for domain in _SOCIAL_NOISE_DOMAINS)
 
 
+_ATS_HOST_HINTS = (
+    "workable.com",
+    "greenhouse.io",
+    "lever.co",
+    "ashbyhq.com",
+    "smartrecruiters.com",
+    "myworkdayjobs.com",
+    "icims.com",
+    "bamboohr.com",
+    "rippling.com",
+    "gem.com",
+)
+_AGGREGATOR_HOSTS = (
+    "indeed.",
+    "ziprecruiter.",
+    "linkedin.",
+    "glassdoor.",
+    "naukri.",
+    "wellfound.",
+    "remoterocketship.",
+    "applyx.",
+    "foundit.",
+    "monster.",
+    "airtribe.",
+    "simplyhired.",
+)
+
+
+def _get_url_priority_tier(url: str) -> int:
+    """Rank search result URLs into Tier 1 (company/ATS), Tier 2 (direct board post), Tier 3 (listing page)."""
+    raw = (url or "").strip()
+    if not raw:
+        return 3
+    if is_aggregator_search_url(raw):
+        return 3
+    parsed = urlparse(raw)
+    host = (parsed.netloc or "").lower()
+    path = (parsed.path or "").lower()
+    if any(ats in host for ats in _ATS_HOST_HINTS):
+        return 1
+    if not any(agg in host for agg in _AGGREGATOR_HOSTS) and any(
+        seg in path for seg in ("/career", "/careers", "/jobs", "/job/", "/positions", "/openings")
+    ):
+        return 1
+    return 2
+
+
 def _supports_limit_param(tool: BaseTool) -> bool:
     """Return True if upstream MCP tool schema accepts a 'limit' parameter."""
     schema = getattr(tool, "args_schema", None)
@@ -755,7 +802,15 @@ def normalize_tool_output(
                     for it in raw_items
                     if isinstance(it, dict) and not _is_social_noise_url(str(it.get("url") or ""))
                 ]
-                top_items = (filtered_items or raw_items)[:10]
+                ranked_source = filtered_items or [it for it in raw_items if isinstance(it, dict)]
+                ranked_items = [
+                    it
+                    for _, it in sorted(
+                        enumerate(ranked_source),
+                        key=lambda pair: (_get_url_priority_tier(str(pair[1].get("url") or "")), pair[0]),
+                    )
+                ]
+                top_items = ranked_items[:10]
                 lines = [f"Found {len(top_items)} relevant results:"]
                 for i, it in enumerate(top_items, 1):
                     title = it.get("title") or it.get("name") or "Unknown Title"
@@ -766,7 +821,7 @@ def normalize_tool_output(
                     desc = (it.get("description") or it.get("snippet") or "")[:120].replace("\n", " ")
                     entry = f"{i}. {title}{company_str} ({location})\n   URL: {url}\n   Summary: {desc}..."
                     if is_aggregator_search_url(url):
-                        entry += "\n   Note: Listing/search page — scrape to extract direct job links inside (do NOT save this parent URL)."
+                        entry += "\n   Note: Listing/search page (Tier 3) — only scrape if direct Tier 1/2 links above are exhausted (do NOT save this parent URL)."
                     lines.append(entry)
                 return "\n".join(lines)
             elif isinstance(data.get("data"), dict) and isinstance(data["data"].get("markdown"), str):

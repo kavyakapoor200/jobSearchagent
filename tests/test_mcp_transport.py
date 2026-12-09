@@ -407,3 +407,45 @@ def test_extract_job_details_llm_retries_on_429(monkeypatch):
     assert res.title == "AI Engineer"
     assert attempts == 3
     assert sleep_calls == [1.0, 2.0]
+
+
+def test_normalize_tool_output_ranks_urls_by_tier_without_dropping():
+    """Verify Tier 1 (company/ATS) -> Tier 2 (direct board) -> Tier 3 (listing) ordering keeps all valid links."""
+    import json
+
+    payload = json.dumps(
+        {
+            "results": [
+                {
+                    "title": "Indeed Search List",
+                    "url": "https://uk.indeed.com/q-ai-engineer-jobs.html",
+                    "description": "Search list",
+                },
+                {
+                    "title": "Direct Indeed Job",
+                    "url": "https://in.indeed.com/viewjob?jk=abc111",
+                    "description": "Direct posting",
+                },
+                {
+                    "title": "Company Career Job",
+                    "url": "https://acme.ai/careers/ai-engineer",
+                    "description": "Direct company career",
+                },
+                {
+                    "title": "Workable ATS Job",
+                    "url": "https://jobs.workable.com/view/xyz123/ai-engineer",
+                    "description": "Workable ATS",
+                },
+            ]
+        }
+    )
+
+    output = mcp_tools.normalize_tool_output("firecrawl_search", payload)
+    assert "Found 4 relevant results:" in output
+    pos_company = output.index("https://acme.ai/careers/ai-engineer")
+    pos_workable = output.index("https://jobs.workable.com/view/xyz123/ai-engineer")
+    pos_direct_indeed = output.index("https://in.indeed.com/viewjob?jk=abc111")
+    pos_list_indeed = output.index("https://uk.indeed.com/q-ai-engineer-jobs.html")
+
+    assert pos_company < pos_direct_indeed < pos_list_indeed
+    assert pos_workable < pos_direct_indeed < pos_list_indeed

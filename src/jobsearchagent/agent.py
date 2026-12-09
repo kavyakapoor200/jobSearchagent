@@ -30,6 +30,7 @@ from langgraph.types import Command, interrupt
 from jobsearchagent.csv_tools import (
     filter_missing_skills,
     get_filesystem_csv_tools,
+    is_aggregator_search_url,
     set_active_csv_path,
 )
 from jobsearchagent.mcp_tools import load_firecrawl_mcp_tools, load_mcp_agent_tools
@@ -106,7 +107,7 @@ def build_system_prompt(
         "     * If the user asks to evaluate/match a role description, reason directly against the profile (no tools needed).\n"
         "     * If the user asks to check saved jobs, use `read_saved_jobs`.\n"
         "     * If the user asks to find, evaluate and save, perform the pipeline: search -> scrape top candidate -> match -> save if score >= 60.\n"
-        "     * SOURCE & LOCATION DIVERSITY: Value and search direct company career pages (`/careers`, Greenhouse, Lever, Workable, Ashby) as well as major job boards so the candidate gets strong options. Unless the user explicitly names another city, search using the candidate's Preferred Locations and skip On-site roles in unrelated cities.\n"
+        "     * SEARCH & LOCATION FLOW: Start with `jobs_search`; scrape top-ranked direct links before listing pages. Value company career pages (`/careers`, Greenhouse, Lever, Workable, Ashby) as well as job boards. Unless the user explicitly names another city, search using Preferred Locations and skip On-site roles in unrelated cities.\n"
         "     * RESTRICTED / EXPIRED PAGES: If `firecrawl_scrape` returns an unavailable URL notice, skip it quietly and evaluate the next candidate URL, or finish with the valid jobs already found (never score or output a job card for an unavailable URL).\n"
         "     * NEVER treat a search-results or category listing page (e.g. `ziprecruiter.com/Jobs/...`, `indeed.com/q-...`, `linkedin.com/jobs/search`, `glassdoor.com/...-SRCH`) as an individual job to score or save. If scraping a listing page returns `Direct Job Postings Found Inside`, scrape those direct job URLs instead.\n"
         "     * For requests outside job search (stories, weather, general questions, creative writing), politely say that you only help with job search, write no content, and call no tools.\n\n"
@@ -247,6 +248,8 @@ class RunGuard:
         self.token_window: List[tuple[float, int]] = []
         self.scraped_jobs_state: Dict[str, Dict[str, Any]] = {}
         self.skipped_urls_state: List[Dict[str, str]] = []
+        self.direct_urls_collected: set[str] = set()
+        self.tier1_search_done: bool = False
         self.dedup_hits = 0
         self.tpm_cooldowns = 0
 
@@ -266,6 +269,8 @@ class RunGuard:
         self.call_history.clear()
         self.scraped_jobs_state.clear()
         self.skipped_urls_state.clear()
+        self.direct_urls_collected.clear()
+        self.tier1_search_done = False
         self.processed_jobs_count = 0
         self.search_calls_count = 0
         self.dedup_hits = 0
@@ -388,10 +393,47 @@ class RunGuard:
 
         return None
 
+    def unvisited_direct_urls_count(self) -> int:
+        """Return count of collected Tier 1/2 direct URLs not yet scraped or skipped."""
+        visited = set(self.scraped_jobs_state.keys()) | {
+            entry["url"] for entry in self.skipped_urls_state if entry.get("url")
+        }
+        return len(self.direct_urls_collected - visited)
+
+    def _record_search_urls(self, tool_name: str, result: Any) -> None:
+        """Record non-aggregator direct candidate URLs from Tier 1/2 search outputs."""
+        if tool_name == "jobs_search":
+            self.tier1_search_done = True
+        text = str(result or "")
+        for ln in text.splitlines():
+            if "URL:" not in ln:
+                continue
+            found = _extract_first_url(ln)
+            if found and not is_aggregator_search_url(found):
+                self.direct_urls_collected.add(found)
+
     def _consume_search_slot(self, tool_name: str, kwargs: Dict[str, Any]) -> Optional[str]:
-        """Enforce deterministic per-run search cap so the agent never spins endlessly on searches."""
+        """Enforce deterministic Tier 1->2/3 search gate and per-run search cap."""
         if tool_name not in ("jobs_search", "firecrawl_search"):
             return None
+        required_direct = max(5, self.capped_jobs)
+        unvisited = self.unvisited_direct_urls_count()
+        if tool_name == "firecrawl_search" and self.tier1_search_done and unvisited >= required_direct:
+            logger.info(
+                "RunGuard: Tier 1 already yielded %d direct URLs (>= %d) - skipping Tier 2/3 firecrawl_search.",
+                unvisited,
+                required_direct,
+            )
+            record_guardrail_event(
+                "runguard.tier_gate_blocked",
+                input_data={"tool": tool_name, "args": kwargs},
+                output_data={"unvisited_direct_urls": unvisited, "required": required_direct},
+                status_message=f"Skipped Tier 2/3 {tool_name}: {unvisited} direct URLs already collected",
+            )
+            return (
+                f"RunGuard: Tier 1 already provided {unvisited} direct candidate URLs. "
+                "Do not run extra search; scrape the top-ranked URLs already returned."
+            )
         if self.search_calls_count >= self.max_search_calls:
             logger.info(
                 "RunGuard: Search cap reached (%d/%d) - blocking extra '%s'.",
@@ -511,6 +553,8 @@ class RunGuard:
 
             if tool.name == "firecrawl_scrape":
                 result = self._record_scrape_outcome(kwargs, result)
+            elif tool.name in ("jobs_search", "firecrawl_search"):
+                self._record_search_urls(tool.name, result)
 
             self.store_result(tool.name, kwargs, result)
             self.record_tokens(len(str(result)) // 4)
@@ -548,6 +592,8 @@ class RunGuard:
 
             if tool.name == "firecrawl_scrape":
                 result = self._record_scrape_outcome(kwargs, result)
+            elif tool.name in ("jobs_search", "firecrawl_search"):
+                self._record_search_urls(tool.name, result)
 
             self.store_result(tool.name, kwargs, result)
             self.record_tokens(len(str(result)) // 4)

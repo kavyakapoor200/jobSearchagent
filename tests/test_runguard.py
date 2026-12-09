@@ -598,3 +598,53 @@ async def test_runguard_url_state_recovery_and_neutral_skip_handling():
     note = agent._build_shortfall_note(1, budget_exceeded=False)
     assert "Found 1 valid role(s) (requested 3)" in note
     assert "example.com" in note
+
+
+@pytest.mark.asyncio
+async def test_runguard_tier_gate_skips_firecrawl_search_when_tier1_has_5_plus_direct_urls():
+    """Verify RunGuard skips Tier 2/3 firecrawl_search once Tier 1 jobs_search yields 5+ direct URLs."""
+    web_calls = 0
+
+    @tool
+    def jobs_search(query: str) -> str:
+        """Tier 1 job search."""
+        return "\n".join(
+            [f"{i}. AI Engineer\n   URL: https://jobs.workable.com/view/job{i}" for i in range(1, 6)]
+        )
+
+    @tool
+    def firecrawl_search(query: str) -> str:
+        """Tier 2/3 web search."""
+        nonlocal web_calls
+        web_calls += 1
+        return "1. Backup Role\n   URL: https://acme.ai/careers/ai"
+
+    @tool
+    def firecrawl_scrape(url: str) -> str:
+        """Scrape URL."""
+        return (
+            "# **Scrape Rejected / Restricted (Skip This URL)**\n"
+            f"- **URL:** {url}\n"
+            "- **Reason:** Expired\n"
+            "- **Next Step:** Skip."
+        )
+
+    guard = RunGuard(target_jobs=3)
+    g_jobs = guard.wrap_tool(jobs_search)
+    g_web = guard.wrap_tool(firecrawl_search)
+    g_scrape = guard.wrap_tool(firecrawl_scrape)
+
+    await g_jobs.ainvoke({"query": "AI Engineer"})
+    assert guard.unvisited_direct_urls_count() == 5
+
+    # Tier 2/3 search must be blocked while 5 unvisited direct URLs remain
+    blocked = await g_web.ainvoke({"query": "AI Engineer careers"})
+    assert "Tier 1 already provided 5 direct candidate URLs" in blocked
+    assert web_calls == 0
+
+    # Once a direct URL is skipped so unvisited < 5, Tier 2/3 search unlocks
+    await g_scrape.ainvoke({"url": "https://jobs.workable.com/view/job1"})
+    assert guard.unvisited_direct_urls_count() == 4
+    allowed = await g_web.ainvoke({"query": "AI Engineer careers"})
+    assert web_calls == 1
+    assert "https://acme.ai/careers/ai" in allowed
