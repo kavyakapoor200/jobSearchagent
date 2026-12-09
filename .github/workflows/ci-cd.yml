@@ -118,13 +118,13 @@ jobs:
             "commands": [
               "set -e",
               "aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}",
-              "docker pull ${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}",
               "mkdir -p /opt/jobsearchagent/state",
               "touch /opt/jobsearchagent/.env",
               "docker stop jobsearchagent || true",
               "docker rm jobsearchagent || true",
+              "docker system prune -af || true",
+              "docker pull ${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}",
               "docker run -d --name jobsearchagent --restart unless-stopped -p 127.0.0.1:8000:8000 --env-file /opt/jobsearchagent/.env -v /opt/jobsearchagent/state:/app/state ${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}",
-              "docker image prune -f",
               "for i in $(seq 1 15); do curl -fsS http://127.0.0.1:8000/api/health && exit 0 || sleep 2; done",
               "echo 'Healthcheck failed' && docker logs --tail 50 jobsearchagent && exit 1"
             ]

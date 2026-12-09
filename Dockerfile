@@ -30,14 +30,14 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Copy dependency definitions first for Docker layer caching
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --no-install-project --no-cache
 
 # Copy backend source, cached fixtures, and built React dist
 COPY src ./src
 COPY data ./data
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
-RUN uv sync --frozen --no-dev && mkdir -p /app/state
+RUN uv sync --frozen --no-dev --no-cache && mkdir -p /app/state
 
 EXPOSE 8000
 
