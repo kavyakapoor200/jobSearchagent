@@ -90,7 +90,7 @@ export default function ProfileView({
         exclude_keywords: splitCsv(form.exclude_keywords),
         skills: form.skills,
       });
-      setStatusMsg("Candidate preferences saved to profile.json.");
+      setStatusMsg("Candidate preferences saved.");
       if (onProfileUpdated) onProfileUpdated(res.profile);
     } catch (err) {
       setErrorMsg(err.message || "Failed to save profile.");
@@ -185,7 +185,7 @@ export default function ProfileView({
           <div className="flex items-center gap-2">
             <UserCheck className="h-5 w-5 text-emerald-400" />
             <h2 className="text-base font-semibold text-white">
-              Candidate Profile (<code>profile.json</code>)
+              Candidate Profile
             </h2>
           </div>
           <div className="flex items-center gap-2">

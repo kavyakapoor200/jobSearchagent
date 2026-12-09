@@ -95,7 +95,7 @@ export default function AgentWorkspace({
   onGuestUpdated,
   onSwitchToAuth,
 }) {
-  const [question, setQuestion] = useState(PRESET_PROMPTS[0]);
+  const [question, setQuestion] = useState("");
   const [targetJobs, setTargetJobs] = useState("");
   const [autoSave, setAutoSave] = useState(true);
   const [requireSaveApproval, setRequireSaveApproval] = useState(false);
