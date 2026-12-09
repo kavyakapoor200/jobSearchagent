@@ -152,6 +152,103 @@ def filter_missing_skills(
     return filtered
 
 
+_CORE_ROLE_RE = re.compile(
+    r"\b(?:ai|llm|rag|agent|agentic|genai|generative\s+ai|artificial\s+intelligence)\b",
+    re.IGNORECASE,
+)
+_PARTIAL_ROLE_RE = re.compile(
+    r"\b(?:ml|machine\s+learning|nlp|deep\s+learning|data\s+scien\w*|python|backend|software\s+engineer)\b",
+    re.IGNORECASE,
+)
+_SENIOR_LEVEL_RE = re.compile(
+    r"\b(?:senior|sr\.?|staff|lead|principal|director|manager|architect|head\s+of)\b",
+    re.IGNORECASE,
+)
+_JUNIOR_LEVEL_RE = re.compile(
+    r"\b(?:junior|jr\.?|entry[\s-]*level|intern|fresher|new\s+grad|associate)\b",
+    re.IGNORECASE,
+)
+
+
+def compute_deterministic_job_score(
+    *,
+    title: str,
+    location: Optional[str] = None,
+    experience_years: Optional[float] = None,
+    experience_max_years: Optional[float] = None,
+    experience_level: Optional[str] = None,
+    required_skills: List[str] | str | None = None,
+    profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute a deterministic 0-100 match score (Role 15 + Exp 15 + Loc 10 + Skills 60)."""
+    profile_data = profile or {}
+    target_roles = profile_data.get("target_roles", []) or []
+    candidate_skills = profile_data.get("skills", []) or []
+    preferred_locations = profile_data.get("locations") or ["Remote"]
+    candidate_exp = float(profile_data.get("years_experience", 0.0) or 0.0)
+    max_exp = float(profile_data.get("max_experience_years", 2.5) or 2.5)
+
+    # 1. Role match (0..15)
+    title_str = (title or "").strip()
+    title_low = title_str.lower()
+    if any(r.strip().lower() in title_low for r in target_roles if str(r).strip()) or _CORE_ROLE_RE.search(title_str):
+        role_score = 15
+    elif _PARTIAL_ROLE_RE.search(title_str):
+        role_score = 7
+    else:
+        role_score = 0
+
+    # 2. Experience match (0..15, neutral 8 when unstated)
+    level_context = f"{title_str} {experience_level or ''}"
+    if _SENIOR_LEVEL_RE.search(level_context) and candidate_exp < 3.0:
+        exp_score = 0
+    elif experience_years is None:
+        exp_score = 15 if _JUNIOR_LEVEL_RE.search(level_context) else 8
+    else:
+        min_req = float(experience_years)
+        if min_req >= 3.0 and candidate_exp < min_req:
+            exp_score = 0
+        elif experience_max_years is not None and min_req <= candidate_exp <= float(experience_max_years):
+            exp_score = 15
+        elif min_req <= 2.0 or min_req <= max_exp:
+            exp_score = 15
+        else:
+            exp_score = 0
+
+    # 3. Location match (0..10)
+    loc_low = (location or "").strip().lower()
+    loc_score = (
+        10
+        if loc_low and any(str(pref).strip().lower() in loc_low for pref in preferred_locations if str(pref).strip())
+        else 0
+    )
+
+    # 4. Skills match (0..60 with minimum denominator 4 to prevent 1-skill 100/100 inflation)
+    jd_items = _split_skill_items(required_skills)
+    matched, missing = compute_skill_match(
+        jd_items,
+        candidate_skills=candidate_skills,
+        target_roles=target_roles,
+    )
+    if not jd_items:
+        skills_score = 0
+    else:
+        skills_score = min(60, round((len(matched) / max(len(jd_items), 4)) * 60))
+
+    total = min(100, role_score + exp_score + loc_score + skills_score)
+    return {
+        "match_score": total,
+        "breakdown": {
+            "role": role_score,
+            "experience": exp_score,
+            "location": loc_score,
+            "skills": skills_score,
+        },
+        "matched_skills": matched,
+        "missing_skills": missing,
+    }
+
+
 def is_aggregator_search_url(url: str) -> bool:
     """Return True if URL points to a job-board search/category index rather than a single posting."""
     raw = (url or "").strip()

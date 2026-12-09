@@ -25,7 +25,10 @@ from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from pydantic import BaseModel, Field
 
-from jobsearchagent.csv_tools import compute_skill_match, is_aggregator_search_url
+from jobsearchagent.csv_tools import (
+    compute_deterministic_job_score,
+    is_aggregator_search_url,
+)
 from jobsearchagent.observability import create_langfuse_handler, observe_span
 
 logger = logging.getLogger("jobsearchagent.mcp_tools")
@@ -64,6 +67,7 @@ class ParsedJobDetails(BaseModel):
     company: Optional[str] = Field(default=None, description="Company Name")
     location: Optional[str] = Field(default=None, description="Job Location or 'Remote'")
     experience_years: Optional[float] = Field(default=None, description="Minimum years of experience required (e.g. 1.0, 2.5, 3.0, 0 for entry level)")
+    experience_max_years: Optional[float] = Field(default=None, description="Maximum years of experience if a range is stated (e.g. 2.0 for '0-2 years')")
     experience_level: Optional[str] = Field(default=None, description="Junior/Entry, Mid-level, Senior, or Lead")
     required_skills: List[str] = Field(
         default_factory=list,
@@ -346,16 +350,27 @@ def normalize_tool_output(
             ]
 
             profile = _load_profile_for_match(profile_path=profile_path)
-            if profile is not None and parsed.required_skills:
-                matched, missing = compute_skill_match(
-                    parsed.required_skills,
-                    candidate_skills=profile.get("skills", []) or [],
-                    target_roles=profile.get("target_roles", []) or [],
+            if profile is not None:
+                scored = compute_deterministic_job_score(
+                    title=parsed.title,
+                    location=parsed.location,
+                    experience_years=parsed.experience_years,
+                    experience_max_years=parsed.experience_max_years,
+                    experience_level=parsed.experience_level,
+                    required_skills=parsed.required_skills,
+                    profile=profile,
                 )
+                matched = scored["matched_skills"]
+                missing = scored["missing_skills"]
+                bd = scored["breakdown"]
                 matched_disp = ", ".join(matched) if matched else "None"
                 missing_disp = ", ".join(missing) if missing else "None"
                 spec_lines.append(
                     f"- **Deterministic Skill Match (vs Candidate Profile):** Matched: {matched_disp} | Missing Required: {missing_disp}"
+                )
+                spec_lines.append(
+                    f"- **Deterministic Match Score (Python Formula):** {scored['match_score']}/100 "
+                    f"(Role: {bd['role']}/15, Experience: {bd['experience']}/15, Location: {bd['location']}/10, Skills: {bd['skills']}/60)"
                 )
 
             return "\n".join(spec_lines)

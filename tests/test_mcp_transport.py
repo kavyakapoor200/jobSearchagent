@@ -196,3 +196,64 @@ def test_normalize_tool_output_appends_deterministic_skill_match(monkeypatch, tm
     assert "Deterministic Skill Match (vs Candidate Profile):" in output
     assert "Matched: Python, LangGraph, RAG" in output
     assert "Missing Required: Kubernetes" in output
+    assert "**Deterministic Match Score (Python Formula):** 85/100" in output
+    assert "(Role: 15/15, Experience: 15/15, Location: 10/10, Skills: 45/60)" in output
+
+
+def test_compute_deterministic_job_score_formula_and_edge_cases():
+    """Verify fixed 100-pt formula (Role 15 + Exp 15 + Loc 10 + Skills 60 with min denom 4 and neutral 8 exp)."""
+    from jobsearchagent.csv_tools import compute_deterministic_job_score
+
+    profile = {
+        "target_roles": ["AI Engineer", "LLM Engineer", "RAG Engineer"],
+        "skills": ["Python", "LangChain", "LangGraph", "FastAPI", "Docker", "AWS", "RAGAS"],
+        "years_experience": 0.7,
+        "max_experience_years": 2.5,
+        "locations": ["Chennai", "Remote"],
+    }
+
+    # 1. 1-skill JD must NOT inflate to 100/100 (uses min denominator 4 => 1/4 * 60 = 15)
+    one_skill = compute_deterministic_job_score(
+        title="Junior LLM Engineer",
+        location="Remote",
+        experience_years=0.0,
+        experience_max_years=2.0,
+        required_skills=["Python"],
+        profile=profile,
+    )
+    assert one_skill["breakdown"] == {"role": 15, "experience": 15, "location": 10, "skills": 15}
+    assert one_skill["match_score"] == 55
+
+    # 2. 0-skill vague JD + unstated experience (no Junior/Senior tag) => neutral 8 exp + 0 skills = 33
+    zero_skill = compute_deterministic_job_score(
+        title="AI Engineer",
+        location="Chennai, India",
+        experience_years=None,
+        required_skills=[],
+        profile=profile,
+    )
+    assert zero_skill["breakdown"] == {"role": 15, "experience": 8, "location": 10, "skills": 0}
+    assert zero_skill["match_score"] == 33
+
+    # 3. 3+ yrs experience scores 0 for experience; partial ML role scores 7; 4/4 skills = 60
+    senior_ml = compute_deterministic_job_score(
+        title="ML Platform Engineer",
+        location="Berlin, Germany",
+        experience_years=3.0,
+        required_skills=["Python", "FastAPI", "Docker", "AWS"],
+        profile=profile,
+    )
+    assert senior_ml["breakdown"] == {"role": 7, "experience": 0, "location": 0, "skills": 60}
+    assert senior_ml["match_score"] == 67
+
+    # 4. Full match across all 4 dimensions => 100/100
+    perfect = compute_deterministic_job_score(
+        title="Junior RAG Engineer",
+        location="Remote",
+        experience_years=0.0,
+        experience_max_years=1.5,
+        required_skills=["Python", "LangGraph", "FastAPI", "RAG"],
+        profile=profile,
+    )
+    assert perfect["match_score"] == 100
+    assert perfect["missing_skills"] == []
