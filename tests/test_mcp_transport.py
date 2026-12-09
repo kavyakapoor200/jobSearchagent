@@ -257,3 +257,95 @@ def test_compute_deterministic_job_score_formula_and_edge_cases():
     )
     assert perfect["match_score"] == 100
     assert perfect["missing_skills"] == []
+
+
+def test_normalize_tool_output_regex_first_skips_20b_on_long_jd(monkeypatch):
+    """Verify full-JD regex extracts bottom-of-page exp/skills without calling 20B and picks smallest exp."""
+    llm_called = False
+
+    def fail_if_called(_text):
+        nonlocal llm_called
+        llm_called = True
+        return None
+
+    monkeypatch.setattr(mcp_tools, "extract_job_details_llm", fail_if_called)
+
+    long_intro = "We are building next-generation voice AI systems.\n" * 160  # > 7,500 chars
+    raw_jd = (
+        "# AI Data Engineer\n"
+        "at Blue Machines AI\n"
+        "Bengaluru, India\n\n"
+        + long_intro
+        + "\n### What we're looking for\n"
+        "- 3+ years software engineering or 1–2 years building data pipelines.\n"
+        "- Strong Python, FastAPI, REST APIs, Hugging Face, LangChain, Docker, CI/CD, and C++.\n"
+    )
+
+    output = mcp_tools.normalize_tool_output(
+        "firecrawl_scrape",
+        raw_jd,
+        source_url="https://jobs.workable.com/view/abc",
+    )
+
+    assert llm_called is False
+    assert "# **Job Specification: AI Data Engineer**" in output
+    assert "- **Company:** Blue Machines AI" in output
+    assert "- **Location:** Bengaluru" in output
+    assert "- **Experience Required:** 1–2 years" in output  # picked smallest (1-2 vs 3+)
+    assert "Python" in output
+    assert "FastAPI" in output
+    assert "LangChain" in output
+    assert "Docker" in output
+    assert "C++" in output
+
+
+def test_extract_experience_freshers_and_seniority():
+    """Verify freshers -> 0-1 yrs and Senior title seniority extraction."""
+    det = mcp_tools.extract_job_details_regex(
+        "Senior AI Engineer at NovaLabs\nRemote\nFreshers welcome; Python and RAG required."
+    )
+    assert det.title == "Senior AI Engineer"
+    assert det.company == "NovaLabs"
+    assert det.location == "Remote"
+    assert det.experience_level == "Senior"
+    assert det.experience_years == 0.0
+    assert det.experience_max_years == 1.0
+    assert "Python" in det.required_skills
+    assert "RAG" in det.required_skills
+
+
+def test_extract_job_details_llm_retries_on_429(monkeypatch):
+    """Verify 20B fallback extractor retries on 429 with 1s, 2s, 4s backoff."""
+    import langchain_groq
+
+    sleep_calls = []
+    attempts = 0
+
+    class FakeExtractor:
+        def invoke(self, _prompt, config=None):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                raise RuntimeError("Error code: 429 - rate_limit_exceeded")
+            return mcp_tools.ParsedJobDetails(
+                title="AI Engineer",
+                required_skills=["Python"],
+                summary="Build AI apps.",
+            )
+
+    class FakeChatGroq:
+        def __init__(self, **_kwargs):
+            pass
+
+        def with_structured_output(self, _schema):
+            return FakeExtractor()
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
+    monkeypatch.setattr(langchain_groq, "ChatGroq", FakeChatGroq)
+    monkeypatch.setattr(mcp_tools.time, "sleep", lambda s: sleep_calls.append(s))
+
+    res = mcp_tools.extract_job_details_llm("Cookie Policy\nApply Now\nSome unstructured JD text")
+    assert res is not None
+    assert res.title == "AI Engineer"
+    assert attempts == 3
+    assert sleep_calls == [1.0, 2.0]

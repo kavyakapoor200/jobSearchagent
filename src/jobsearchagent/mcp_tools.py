@@ -16,6 +16,8 @@ import os
 import re
 import shutil
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
@@ -84,46 +86,419 @@ class ParsedJobDetails(BaseModel):
     )
 
 
+_LLM_20B_SEMAPHORE = threading.Semaphore(3)
+_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+
+_NOISE_LINE_RE = re.compile(
+    r"(?i)^(?:"
+    r"cookie\s+(?:policy|preferences|settings)|accept\s+all\s+cookies|manage\s+cookies|"
+    r"privacy\s+policy|terms\s+(?:of\s+service|of\s+use|&\s*conditions)|"
+    r"equal\s+opportunity\s+employer|eeo\s+statement|all\s+qualified\s+applicants|"
+    r"sign\s+in|log\s+in|create\s+an?\s+account|share\s+(?:this\s+)?job|"
+    r"apply\s+now|save\s+job|report\s+(?:this\s+)?job|skip\s+to\s+(?:main\s+)?content|"
+    r"copyright\s*©|©\s*\d{4}|powered\s+by\s+(?:workable|greenhouse|lever|ashby)"
+    r")\b"
+)
+
+# Master catalog of ~130 canonical AI/ML/LLM/Data/Backend/Cloud skills and their aliases.
+# Matched with (?<!\w)...(?!\w) word boundaries (handles punctuation like C++, CI/CD, Node.js).
+_MASTER_SKILL_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "Python": ("python",),
+    "SQL": ("sql",),
+    "TypeScript": ("typescript",),
+    "JavaScript": ("javascript", "ecmascript"),
+    "Java": ("java",),
+    "Go": ("golang",),
+    "Rust": ("rust",),
+    "C++": ("c++",),
+    "C#": ("c#",),
+    "Scala": ("scala",),
+    "Bash": ("bash", "shell scripting"),
+    "Linux": ("linux",),
+    "Git": ("git",),
+    "LLM": ("llm", "llms", "large language model", "large language models"),
+    "Generative AI": ("generative ai", "genai", "gen ai"),
+    "AI Agents": ("ai agent", "ai agents", "agentic ai", "agentic workflows", "multi-agent", "intelligent agents"),
+    "LangChain": ("langchain",),
+    "LangGraph": ("langgraph",),
+    "LlamaIndex": ("llamaindex", "llama index"),
+    "CrewAI": ("crewai",),
+    "AutoGen": ("autogen",),
+    "Semantic Kernel": ("semantic kernel",),
+    "Haystack": ("haystack",),
+    "DSPy": ("dspy",),
+    "MCP": ("mcp", "model context protocol"),
+    "OpenAI API": ("openai", "openai api", "gpt-4", "gpt-4o", "chatgpt api"),
+    "Anthropic": ("anthropic", "claude api"),
+    "Gemini": ("gemini api", "google gemini"),
+    "Groq": ("groq",),
+    "LiteLLM": ("litellm",),
+    "Ollama": ("ollama",),
+    "vLLM": ("vllm",),
+    "Hugging Face": ("hugging face", "huggingface", "hugging face datasets"),
+    "Transformers": ("transformers", "huggingface transformers"),
+    "Azure OpenAI": ("azure openai",),
+    "Azure AI Foundry": ("azure ai foundry",),
+    "AWS Bedrock": ("bedrock", "aws bedrock", "amazon bedrock"),
+    "Vertex AI": ("vertex ai",),
+    "RAG": ("rag", "retrieval-augmented generation", "retrieval augmented generation", "hybrid retrieval"),
+    "GraphRAG": ("graphrag", "graph rag"),
+    "Prompt Engineering": ("prompt engineering", "prompt optimization", "prompt design"),
+    "Embeddings": ("embeddings", "bge embeddings", "text embeddings", "dense embeddings"),
+    "Reranking": ("reranking", "cross-encoder", "cross encoder"),
+    "BM25": ("bm25",),
+    "Qdrant": ("qdrant",),
+    "ChromaDB": ("chromadb", "chroma"),
+    "Pinecone": ("pinecone",),
+    "Milvus": ("milvus",),
+    "Weaviate": ("weaviate",),
+    "pgvector": ("pgvector",),
+    "FAISS": ("faiss",),
+    "Elasticsearch": ("elasticsearch",),
+    "OpenSearch": ("opensearch",),
+    "Neo4j": ("neo4j",),
+    "Vector Databases": ("vector database", "vector databases", "vector db", "vector store"),
+    "PyTorch": ("pytorch",),
+    "TensorFlow": ("tensorflow",),
+    "Keras": ("keras",),
+    "JAX": ("jax",),
+    "Scikit-learn": ("scikit-learn", "sklearn"),
+    "XGBoost": ("xgboost",),
+    "LightGBM": ("lightgbm",),
+    "Fine-tuning": ("fine-tuning", "fine tuning", "finetuning"),
+    "LoRA": ("lora",),
+    "QLoRA": ("qlora",),
+    "PEFT": ("peft",),
+    "RLHF": ("rlhf",),
+    "DPO": ("dpo",),
+    "NLP": ("nlp", "natural language processing"),
+    "Computer Vision": ("computer vision", "opencv"),
+    "Speech Recognition": ("speech recognition", "asr", "stt", "speech-to-text"),
+    "Text-to-Speech": ("tts", "text-to-speech"),
+    "Whisper": ("whisper",),
+    "Multimodal": ("multimodal", "vision-language", "vlm"),
+    "Audio Processing": ("librosa", "torchaudio", "ffmpeg", "sox", "audio processing"),
+    "Pandas": ("pandas",),
+    "NumPy": ("numpy",),
+    "Polars": ("polars",),
+    "Spark": ("pyspark", "apache spark", "spark"),
+    "Ray": ("ray",),
+    "Dask": ("dask",),
+    "Kafka": ("kafka", "apache kafka"),
+    "Airflow": ("airflow", "apache airflow"),
+    "dbt": ("dbt",),
+    "Snowflake": ("snowflake",),
+    "BigQuery": ("bigquery",),
+    "Databricks": ("databricks",),
+    "RAGAS": ("ragas",),
+    "DeepEval": ("deepeval",),
+    "Model Evaluation": ("model evaluation", "llm-as-a-judge", "llm-as-judge", "offline evals", "evals"),
+    "LangSmith": ("langsmith",),
+    "Langfuse": ("langfuse",),
+    "Mem0": ("mem0",),
+    "FastAPI": ("fastapi",),
+    "Flask": ("flask",),
+    "Django": ("django",),
+    "REST APIs": ("rest api", "rest apis", "restful", "restful api", "restful apis"),
+    "GraphQL": ("graphql",),
+    "gRPC": ("grpc",),
+    "Pydantic": ("pydantic",),
+    "asyncio": ("asyncio",),
+    "Celery": ("celery",),
+    "Redis": ("redis",),
+    "PostgreSQL": ("postgresql", "postgres"),
+    "MongoDB": ("mongodb",),
+    "SQLite": ("sqlite",),
+    "MySQL": ("mysql",),
+    "Supabase": ("supabase",),
+    "DynamoDB": ("dynamodb",),
+    "Cosmos DB": ("cosmos db", "cosmosdb"),
+    "Node.js": ("node.js", "nodejs"),
+    "React": ("react", "reactjs"),
+    "Next.js": ("next.js", "nextjs"),
+    "Gradio": ("gradio",),
+    "Streamlit": ("streamlit",),
+    "Docker": ("docker", "containerized", "containers"),
+    "Kubernetes": ("kubernetes", "k8s"),
+    "AWS": ("aws", "amazon web services"),
+    "GCP": ("gcp", "google cloud", "google cloud platform"),
+    "Azure": ("azure", "microsoft azure"),
+    "Terraform": ("terraform",),
+    "CI/CD": ("ci/cd", "cicd", "ci cd"),
+    "GitHub Actions": ("github actions",),
+    "GitLab CI": ("gitlab ci",),
+    "Jenkins": ("jenkins",),
+    "Prometheus": ("prometheus",),
+    "Grafana": ("grafana",),
+    "OpenTelemetry": ("opentelemetry", "otel"),
+    "Jaeger": ("jaeger",),
+    "Datadog": ("datadog",),
+    "MLflow": ("mlflow",),
+    "Weights & Biases": ("weights & biases", "wandb"),
+    "pytest": ("pytest",),
+    "Render": ("render",),
+    "Vercel": ("vercel",),
+}
+
+_COMPILED_SKILL_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
+    (
+        canonical,
+        re.compile(
+            "|".join(rf"(?<!\w){re.escape(alias)}(?!\w)" for alias in aliases),
+            re.IGNORECASE,
+        ),
+    )
+    for canonical, aliases in _MASTER_SKILL_ALIASES.items()
+]
+
+_CITY_LOCATION_ALIASES: Tuple[Tuple[str, str], ...] = (
+    ("bengaluru", "Bengaluru"),
+    ("bangalore", "Bengaluru"),
+    ("new delhi", "New Delhi"),
+    ("delhi ncr", "Delhi NCR"),
+    ("delhi", "Delhi"),
+    ("gurugram", "Gurugram"),
+    ("gurgaon", "Gurugram"),
+    ("noida", "Noida"),
+    ("chennai", "Chennai"),
+    ("hyderabad", "Hyderabad"),
+    ("mumbai", "Mumbai"),
+    ("pune", "Pune"),
+    ("kolkata", "Kolkata"),
+    ("ahmedabad", "Ahmedabad"),
+    ("san francisco", "San Francisco"),
+    ("new york", "New York"),
+    ("seattle", "Seattle"),
+    ("austin", "Austin"),
+    ("london", "London"),
+    ("berlin", "Berlin"),
+    ("singapore", "Singapore"),
+    ("toronto", "Toronto"),
+)
+
+_EXP_RANGE_RE = re.compile(
+    r"\b(\d{1,2}(?:\.\d+)?)\s*(?:–|—|-|to)\s*(\d{1,2}(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b",
+    re.IGNORECASE,
+)
+_EXP_SINGLE_RE = re.compile(
+    r"(?:\b(\d{1,2}(?:\.\d+)?)\s*\+\s*(?:years?|yrs?)\b|"
+    r"\b(\d{1,2}(?:\.\d+)?)\s*(?:years?|yrs?)\s+(?:of\s+)?(?:experience|building|developing|working|in\b)|"
+    r"(?:minimum|at\s+least|requires?)\s+(?:of\s+)?(\d{1,2}(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b)",
+    re.IGNORECASE,
+)
+_FRESHER_RE = re.compile(
+    r"\b(?:freshers?|entry[\s-]*level|new\s+grad(?:uate)?s?|internship|intern)\b",
+    re.IGNORECASE,
+)
+_SENIORITY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("Principal", re.compile(r"\bprincipal\b", re.IGNORECASE)),
+    ("Staff", re.compile(r"\bstaff\b", re.IGNORECASE)),
+    ("Lead", re.compile(r"\blead\b", re.IGNORECASE)),
+    ("Senior", re.compile(r"\b(?:senior|sr\.?)\b", re.IGNORECASE)),
+    ("Junior/Entry", re.compile(r"\b(?:junior|jr\.?|entry[\s-]*level|freshers?|intern)\b", re.IGNORECASE)),
+    ("Mid-level", re.compile(r"\bmid[\s-]*level\b", re.IGNORECASE)),
+)
+
+
+def _strip_universal_noise(full_text: str) -> str:
+    """Remove universal non-JD lines (cookies, legal, login/share chrome) without assuming JD structure."""
+    kept: List[str] = []
+    for raw_line in (full_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            kept.append("")
+            continue
+        if _NOISE_LINE_RE.match(line):
+            continue
+        kept.append(raw_line)
+    cleaned = "\n".join(kept)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def _extract_experience_from_text(text: str) -> Tuple[Optional[float], Optional[float]]:
+    """Scan full JD text for experience ranges/years; if multiple appear, pick the smallest minimum."""
+    candidates: List[Tuple[float, Optional[float]]] = []
+
+    for m in _EXP_RANGE_RE.finditer(text or ""):
+        try:
+            low, high = float(m.group(1)), float(m.group(2))
+            if 0 <= low <= high <= 15:
+                candidates.append((low, high))
+        except ValueError:
+            pass
+
+    for m in _EXP_SINGLE_RE.finditer(text or ""):
+        raw_num = next((g for g in m.groups() if g is not None), None)
+        if raw_num is not None:
+            try:
+                val = float(raw_num)
+                if 0 <= val <= 15:
+                    candidates.append((val, None))
+            except ValueError:
+                pass
+
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], 0 if item[1] is not None else 1, item[1] or 0.0))
+        return candidates[0]
+
+    if _FRESHER_RE.search(text or ""):
+        return 0.0, 1.0
+
+    return None, None
+
+
+def _extract_skills_from_text(text: str) -> List[str]:
+    """Deterministically extract deduplicated skills from full JD text using master regex catalog."""
+    if not text:
+        return []
+    found: List[str] = []
+    seen: set[str] = set()
+    for canonical, pattern in _COMPILED_SKILL_PATTERNS:
+        if canonical in seen:
+            continue
+        if pattern.search(text):
+            seen.add(canonical)
+            found.append(canonical)
+    return found
+
+
+def _extract_location_from_text(text: str) -> Optional[str]:
+    """Extract city/country and Remote/Hybrid signal, prioritizing top JD header."""
+    if not text:
+        return None
+    header = text[:2000]
+    cities: List[str] = []
+    seen: set[str] = set()
+    for source in (header, text):
+        for token, display in _CITY_LOCATION_ALIASES:
+            if display in seen:
+                continue
+            if re.search(rf"(?<!\w){re.escape(token)}(?!\w)", source, re.IGNORECASE):
+                seen.add(display)
+                cities.append(display)
+        if cities:
+            break
+
+    is_remote = bool(re.search(r"\bremote\b", header, re.IGNORECASE))
+    is_hybrid = bool(re.search(r"\bhybrid\b", header, re.IGNORECASE))
+
+    if cities:
+        loc = ", ".join(cities[:2])
+        if is_remote:
+            return f"{loc} / Remote"
+        if is_hybrid:
+            return f"{loc} (Hybrid)"
+        return loc
+    if is_remote or re.search(r"\bremote\b", text, re.IGNORECASE):
+        return "Remote"
+    if re.search(r"\bindia\b", header, re.IGNORECASE):
+        return "India"
+    return None
+
+
+def _extract_title_company_seniority(text: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """Extract job title, optional company, and seniority from the top of scraped JD markdown."""
+    lines = [re.sub(r"^[#*\s]+|[*]+$", "", ln).strip() for ln in (text or "").splitlines() if ln.strip()]
+    title = ""
+    company: Optional[str] = None
+
+    for ln in lines[:8]:
+        if len(ln) > 120 or _NOISE_LINE_RE.match(ln):
+            continue
+        if ln.lower().startswith("at ") and title and not company:
+            company = ln[3:].strip()
+            break
+        if not title:
+            at_match = re.match(r"^(.+?)\s+(?:at|@)\s+(.+)$", ln, re.IGNORECASE)
+            if at_match:
+                title = at_match.group(1).strip()
+                company = at_match.group(2).strip()
+            else:
+                title = ln
+
+    header_slice = "\n".join(lines[:10])
+    seniority: Optional[str] = None
+    for label, pat in _SENIORITY_PATTERNS:
+        if pat.search(title or header_slice):
+            seniority = label
+            break
+
+    return title, company, seniority
+
+
+def extract_job_details_regex(full_text: str) -> ParsedJobDetails:
+    """Deterministic full-JD extraction before any character truncation (0 LLM tokens)."""
+    title, company, seniority = _extract_title_company_seniority(full_text)
+    exp_min, exp_max = _extract_experience_from_text(full_text)
+    skills = _extract_skills_from_text(full_text)
+    location = _extract_location_from_text(full_text)
+    return ParsedJobDetails(
+        title=title,
+        company=company,
+        location=location,
+        experience_years=exp_min,
+        experience_max_years=exp_max,
+        experience_level=seniority,
+        required_skills=skills,
+        summary="",
+        is_aggregator_page=False,
+    )
+
+
 def extract_job_details_llm(cleaned_markdown: str) -> Optional[ParsedJobDetails]:
-    """Stage 2: Fast LLM Structured Extractor using lightweight Groq model."""
+    """Stage 2: Fallback LLM Structured Extractor using 20B with concurrency cap and 429 retry."""
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         return None
 
-    snippet = cleaned_markdown[:5500]
+    snippet = _strip_universal_noise(cleaned_markdown)[:6000]
     with observe_span(
         "stage2-jd-extractor",
         as_type="span",
         input_data={"chars": len(snippet)},
         metadata={"extractor_model": "openai/gpt-oss-20b"},
     ) as span:
-        try:
-            from langchain_groq import ChatGroq
+        from langchain_groq import ChatGroq
 
-            llm = ChatGroq(
-                model="openai/gpt-oss-20b",
-                temperature=0.0,
-                groq_api_key=api_key,
-            )
-            extractor = llm.with_structured_output(ParsedJobDetails)
-            handler = create_langfuse_handler()
-            invoke_config = {"callbacks": [handler]} if handler is not None else None
-            parsed = extractor.invoke(
-                "Extract structured job specifications from this job posting. "
-                "Include technical skills mentioned both in bullet lists and inside prose paragraphs "
-                "(e.g. containerized microservices -> Docker, vector retrieval pipelines -> RAG, "
-                "RESTful web services -> REST APIs). Set is_aggregator_page=True only if the text "
-                "is a search-results list of many unrelated jobs rather than one specific role:\n\n"
-                f"{snippet}",
-                config=invoke_config,
-            )
-            if span is not None and parsed is not None:
-                span.update(output=parsed.model_dump())
-            return parsed
-        except Exception as exc:
-            logger.warning("Stage 2 extraction bypassed: %s", exc)
-            if span is not None:
-                span.update(level="WARNING", status_message=str(exc))
+        with _LLM_20B_SEMAPHORE:
+            last_exc: Optional[Exception] = None
+            for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+                try:
+                    llm = ChatGroq(
+                        model="openai/gpt-oss-20b",
+                        temperature=0.0,
+                        groq_api_key=api_key,
+                    )
+                    extractor = llm.with_structured_output(ParsedJobDetails)
+                    handler = create_langfuse_handler()
+                    invoke_config = {"callbacks": [handler]} if handler is not None else None
+                    parsed = extractor.invoke(
+                        "Extract structured job specifications from this job posting. "
+                        "Include technical skills mentioned both in bullet lists and inside prose paragraphs "
+                        "(e.g. containerized microservices -> Docker, vector retrieval pipelines -> RAG, "
+                        "RESTful web services -> REST APIs). Set is_aggregator_page=True only if the text "
+                        "is a search-results list of many unrelated jobs rather than one specific role:\n\n"
+                        f"{snippet}",
+                        config=invoke_config,
+                    )
+                    if span is not None and parsed is not None:
+                        span.update(output=parsed.model_dump())
+                    return parsed
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    is_rate_limit = "429" in msg or "rate_limit" in msg or "rate limit" in msg
+                    if is_rate_limit and attempt < len(_RETRY_BACKOFF_SECONDS):
+                        delay = _RETRY_BACKOFF_SECONDS[attempt]
+                        logger.warning("Stage 2 20B 429 rate limit; retrying in %.1fs...", delay)
+                        time.sleep(delay)
+                        continue
+                    break
+
+            logger.warning("Stage 2 extraction bypassed: %s", last_exc)
+            if span is not None and last_exc is not None:
+                span.update(level="WARNING", status_message=str(last_exc))
             return None
 
 
@@ -312,15 +687,21 @@ def normalize_tool_output(
     # Strip footer boilerplate (similar jobs, privacy policy, copyright)
     text = re.split(r"(?i)\n(?:##?\s*(?:similar jobs|about the company|privacy policy|why join))", text)[0]
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    clean_text = text[:5500]
+    noise_trimmed = _strip_universal_noise(text)
+    clean_text = noise_trimmed[:6000] if tool_name == "firecrawl_scrape" else text[:5500]
 
     if tool_name == "firecrawl_scrape":
         url_is_aggregator = is_aggregator_search_url(source_url)
-        # Stage 2: Fast LLM Structured Extractor (The Brain)
-        parsed = extract_job_details_llm(clean_text)
+        # Stage 1.5: Full-JD deterministic regex extraction BEFORE truncation (0 LLM tokens)
+        det = extract_job_details_regex(text)
 
-        if url_is_aggregator or (parsed is not None and parsed.is_aggregator_page):
-            heading = parsed.title if (parsed and parsed.title) else "Job Search Results"
+        # Call 20B LLM only as fallback when regex found no skills or no title
+        llm_parsed: Optional[ParsedJobDetails] = None
+        if not url_is_aggregator and (not det.required_skills or not det.title):
+            llm_parsed = extract_job_details_llm(noise_trimmed)
+
+        if url_is_aggregator or (llm_parsed is not None and llm_parsed.is_aggregator_page):
+            heading = llm_parsed.title if (llm_parsed and llm_parsed.title) else (det.title or "Job Search Results")
             lines = [
                 f"# **Aggregator / Search Listing Page (DO NOT score or save this URL): {heading}**",
                 f"- **Listing URL:** {source_url or 'Unknown'}",
@@ -334,9 +715,37 @@ def normalize_tool_output(
                 lines.append("- **Next Step:** No direct individual job links were exposed on this listing page. Search for or scrape a direct job posting URL instead.")
             return "\n".join(lines)
 
+        # Merge regex (full-JD) and optional 20B fallback facts
+        if llm_parsed is not None and llm_parsed.title:
+            merged_skills = list(dict.fromkeys([*(llm_parsed.required_skills or []), *det.required_skills]))
+            parsed = ParsedJobDetails(
+                title=llm_parsed.title or det.title,
+                company=llm_parsed.company or det.company,
+                location=llm_parsed.location or det.location,
+                experience_years=(
+                    llm_parsed.experience_years if llm_parsed.experience_years is not None else det.experience_years
+                ),
+                experience_max_years=(
+                    llm_parsed.experience_max_years
+                    if llm_parsed.experience_max_years is not None
+                    else det.experience_max_years
+                ),
+                experience_level=llm_parsed.experience_level or det.experience_level,
+                required_skills=merged_skills,
+                summary=llm_parsed.summary,
+                is_aggregator_page=False,
+            )
+        else:
+            parsed = det
+
         if parsed and parsed.title:
             skills_str = ", ".join(parsed.required_skills) if parsed.required_skills else "None explicitly listed"
-            exp_str = f"{parsed.experience_years} years" if parsed.experience_years is not None else "Not explicitly stated"
+            if parsed.experience_years is not None and parsed.experience_max_years is not None:
+                exp_str = f"{parsed.experience_years:g}–{parsed.experience_max_years:g} years"
+            elif parsed.experience_years is not None:
+                exp_str = f"{parsed.experience_years:g} years"
+            else:
+                exp_str = "Not explicitly stated"
             if parsed.experience_level:
                 exp_str += f" ({parsed.experience_level})"
 
