@@ -26,7 +26,11 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.prebuilt import create_react_agent
 from langgraph.types import Command, interrupt
 
-from jobsearchagent.csv_tools import get_filesystem_csv_tools, set_active_csv_path
+from jobsearchagent.csv_tools import (
+    filter_missing_skills,
+    get_filesystem_csv_tools,
+    set_active_csv_path,
+)
 from jobsearchagent.mcp_tools import load_firecrawl_mcp_tools, load_mcp_agent_tools
 from jobsearchagent.observability import (
     build_langfuse_metadata,
@@ -64,15 +68,27 @@ def build_system_prompt(
     target_roles = profile_data.get("target_roles", ["AI Engineer", "LLM Engineer"])
     skills = profile_data.get("skills", [])
     locations = profile_data.get("locations", ["Remote"])
+    years_exp = profile_data.get("years_experience")
     max_exp = profile_data.get("max_experience_years", 2.5)
+    include_kw = profile_data.get("include_keywords", [])
+    exclude_kw = profile_data.get("exclude_keywords", [])
+
+    extra_profile_lines = []
+    if years_exp is not None:
+        extra_profile_lines.append(f"- Candidate Years of Experience: {years_exp} years")
+    if include_kw:
+        extra_profile_lines.append(f"- Include Keywords: {', '.join(include_kw)}")
+    if exclude_kw:
+        extra_profile_lines.append(f"- Exclude Keywords: {', '.join(exclude_kw)}")
+    extra_profile_block = ("\n" + "\n".join(extra_profile_lines)) if extra_profile_lines else ""
 
     prompt = (
         "You are an autonomous AI Job-Search Agent assisting a candidate with job discovery and evaluation.\n\n"
         "CANDIDATE PROFILE:\n"
         f"- Target Roles: {', '.join(target_roles)}\n"
         f"- Preferred Locations: {', '.join(locations)}\n"
-        f"- Max Experience Required: {max_exp} years\n"
-        f"- Candidate Skills: {', '.join(skills[:35])}\n\n"
+        f"- Max Experience Required: {max_exp} years{extra_profile_block}\n"
+        f"- Candidate Skills: {', '.join(skills)}\n\n"
         "AVAILABLE TOOLS:\n"
         "1. `jobs_search`: Search job postings by query, location, and keywords.\n"
         "2. `firecrawl_search`: Web search for current job postings or company careers pages.\n"
@@ -89,6 +105,7 @@ def build_system_prompt(
         "     * If the user asks to evaluate/match a role description, reason directly against the profile (no tools needed).\n"
         "     * If the user asks to check saved jobs, use `read_saved_jobs`.\n"
         "     * If the user asks to find, evaluate and save, perform the pipeline: search -> scrape top candidate -> match -> save if score >= 60.\n"
+        "     * NEVER treat a search-results or category listing page (e.g. `ziprecruiter.com/Jobs/...`, `indeed.com/q-...`, `linkedin.com/jobs/search`, `glassdoor.com/...-SRCH`) as an individual job to score or save. If scraping a listing page returns `Direct Job Postings Found Inside`, scrape those direct job URLs instead.\n"
         "     * For requests outside job search (stories, weather, general questions, creative writing), politely say that you only help with job search, write no content, and call no tools.\n\n"
         "2. MATCH STEP (Reasoning):\n"
         "   - Compare the job posting against the candidate profile.\n"
@@ -96,7 +113,8 @@ def build_system_prompt(
         "       * Target role match\n"
         f"       * Experience requirement (must be <= {max_exp} years for high score; deduct heavily if senior/5+ years)\n"
         "       * Matched technical skills vs missing required skills\n"
-        "   - Identify `matched_skills` (skills present in both resume and job) and `missing_skills` (skills the job demands that candidate lacks).\n"
+        "   - Identify `matched_skills` (skills required/mentioned by the job that the candidate has) and `missing_skills` (ONLY skills explicitly demanded by the job that the candidate lacks). If `firecrawl_scrape` provides a `Deterministic Skill Match` line, follow it.\n"
+        "   - CRITICAL: NEVER list the candidate's own profile skills (e.g. LangChain, LangGraph, FastAPI, Docker, AWS, CI/CD, Prometheus, RAG) under `missing_skills`, and NEVER penalize `match_score` simply because a brief or generic job posting did not enumerate the candidate's specialized stack. If the job has no unfulfilled requirements, set `Missing Skills` to `None`.\n"
         "   - Write a clear 1-2 sentence `reason`.\n\n"
         "3. SAVE STEP (Threshold & Duplicate Rules):\n"
         "   - Save Threshold is 60: ONLY call `save_job_to_csv` if `match_score >= 60`.\n"
@@ -145,7 +163,7 @@ def build_phase2_system_prompt(
         f"- Target Roles: {', '.join(target_roles)}\n"
         f"- Preferred Locations: {', '.join(locations)}\n"
         f"- Max Experience Required: {max_exp} years\n"
-        f"- Candidate Skills: {', '.join(skills[:35])}\n\n"
+        f"- Candidate Skills: {', '.join(skills)}\n\n"
         "AVAILABLE TOOLS:\n"
         "1. `jobs_search`: Search job postings by query, location, and keywords.\n"
         "2. `firecrawl_search`: Web search for current job postings or company careers pages.\n"
@@ -857,6 +875,7 @@ class JobSearchAgent:
             raw_tools = await load_mcp_agent_tools(
                 csv_path=self.csv_path,
                 include_csv_tools=self.include_csv_tools,
+                profile_path=self.profile_path,
             )
             self.tools = [self.runguard.wrap_tool(t) for t in raw_tools]
         else:
@@ -977,6 +996,28 @@ class JobSearchAgent:
                     })
         return tool_calls
 
+    def _sanitize_parsed_jobs(self, jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Remove any candidate profile skills mistakenly placed into missing_skills."""
+        if not jobs:
+            return jobs
+        profile_data = load_user_profile(profile_path=self.profile_path)
+        candidate_skills = profile_data.get("skills", []) or []
+        target_roles = profile_data.get("target_roles", []) or []
+        if not candidate_skills and not target_roles:
+            return jobs
+
+        sanitized: List[Dict[str, Any]] = []
+        for job in jobs:
+            clean_job = dict(job)
+            clean_job["missing_skills"] = filter_missing_skills(
+                clean_job.get("missing_skills", []),
+                candidate_skills=candidate_skills,
+                target_roles=target_roles,
+                matched_skills=clean_job.get("matched_skills", []),
+            )
+            sanitized.append(clean_job)
+        return sanitized
+
     def _parse_agent_result(
         self,
         result: Dict[str, Any],
@@ -1026,7 +1067,7 @@ class JobSearchAgent:
 
         return {
             "answer": final_answer,
-            "jobs": parse_structured_jobs(final_answer),
+            "jobs": self._sanitize_parsed_jobs(parse_structured_jobs(final_answer)),
             "tool_calls": tool_calls,
             "message_count": len(messages),
             "thread_id": active_thread_id,
@@ -1098,7 +1139,7 @@ class JobSearchAgent:
                         f"> Note: Step budget reached — showing the best results gathered so far.\n\n"
                         f"{recovered_text}"
                     )
-                    recovered_jobs = parse_structured_jobs(recovered_text)
+                    recovered_jobs = self._sanitize_parsed_jobs(parse_structured_jobs(recovered_text))
             except Exception as sum_exc:
                 logger.warning("Partial budget recovery summary failed: %s", sum_exc)
 

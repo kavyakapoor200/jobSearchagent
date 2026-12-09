@@ -9,9 +9,11 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from langchain_core.tools import tool
 
@@ -30,6 +32,150 @@ CSV_COLUMNS = [
 
 DEFAULT_CSV_PATH = Path("jobs.csv")
 SAVE_THRESHOLD = 60
+
+_EMPTY_SKILL_TOKENS = {"", "none", "n/a", "na", "none listed", "none explicitly listed", "-"}
+
+# Canonical equivalence groups: if candidate holds any trigger token (from skills or target_roles),
+# all covered tokens are considered satisfied for deterministic skill matching.
+_SKILL_COVERAGE_RULES: list[tuple[set[str], set[str]]] = [
+    (
+        {"rag", "ragas", "graphrag", "retrievalaugmentedgeneration", "ragengineer"},
+        {"rag", "retrievalaugmentedgeneration"},
+    ),
+    ({"cicd", "githubactions", "gitlabci", "jenkins"}, {"cicd"}),
+    ({"restapi", "restapis"}, {"restapi", "restapis"}),
+    ({"huggingface", "huggingfacetransformers"}, {"huggingface", "huggingfacetransformers"}),
+    (
+        {"llm", "llms", "llmengineer", "litellm", "langchain", "langgraph", "openaiapi", "ollama"},
+        {"llm", "llms"},
+    ),
+    ({"ai", "aiengineer", "genai", "generativeai"}, {"ai"}),
+    ({"lora", "qlora"}, {"lora"}),
+]
+
+
+def _normalize_skill_token(raw: str) -> str:
+    """Normalize a skill label by stripping parenthetical notes and punctuation."""
+    base = re.sub(r"\s*\([^)]*\)\s*", " ", str(raw or "")).strip().lower()
+    return re.sub(r"[^a-z0-9]+", "", base)
+
+
+def _split_skill_items(skills: List[str] | str | None) -> List[str]:
+    """Convert a list or comma-separated skill string into clean individual items."""
+    if not skills:
+        return []
+    if isinstance(skills, str):
+        raw_items = [part.strip() for part in skills.split(",")]
+    else:
+        raw_items = [str(part).strip() for part in skills]
+    return [item for item in raw_items if item and item.lower() not in _EMPTY_SKILL_TOKENS]
+
+
+def _build_covered_skill_tokens(
+    candidate_skills: Iterable[str] = (),
+    target_roles: Iterable[str] = (),
+    matched_skills: List[str] | str | None = None,
+) -> set[str]:
+    """Build normalized set of skills satisfied by candidate profile, target roles, and matched skills."""
+    known_tokens = {_normalize_skill_token(s) for s in candidate_skills if str(s).strip()}
+    known_tokens.update(_normalize_skill_token(r) for r in target_roles if str(r).strip())
+    known_tokens.update(_normalize_skill_token(m) for m in _split_skill_items(matched_skills))
+    known_tokens.discard("")
+
+    covered = set(known_tokens)
+    for triggers, implied in _SKILL_COVERAGE_RULES:
+        if known_tokens & triggers:
+            covered.update(implied)
+    return covered
+
+
+def compute_skill_match(
+    job_skills: List[str] | str | None,
+    candidate_skills: Iterable[str] = (),
+    target_roles: Iterable[str] = (),
+) -> Tuple[List[str], List[str]]:
+    """Deterministically partition job-required skills into (matched, missing) against candidate profile."""
+    items = _split_skill_items(job_skills)
+    if not items:
+        return [], []
+
+    covered = _build_covered_skill_tokens(
+        candidate_skills=candidate_skills,
+        target_roles=target_roles,
+    )
+
+    matched: List[str] = []
+    missing: List[str] = []
+    seen_matched: set[str] = set()
+    seen_missing: set[str] = set()
+
+    for item in items:
+        norm = _normalize_skill_token(item)
+        if not norm:
+            continue
+        if norm in covered:
+            if norm not in seen_matched:
+                seen_matched.add(norm)
+                matched.append(item)
+        elif norm not in seen_missing:
+            seen_missing.add(norm)
+            missing.append(item)
+
+    return matched, missing
+
+
+def filter_missing_skills(
+    missing_skills: List[str] | str | None,
+    candidate_skills: Iterable[str] = (),
+    target_roles: Iterable[str] = (),
+    matched_skills: List[str] | str | None = None,
+) -> List[str]:
+    """Remove any skill from missing_skills that the candidate already possesses or matched."""
+    items = _split_skill_items(missing_skills)
+    if not items:
+        return []
+
+    covered = _build_covered_skill_tokens(
+        candidate_skills=candidate_skills,
+        target_roles=target_roles,
+        matched_skills=matched_skills,
+    )
+
+    filtered: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        norm = _normalize_skill_token(item)
+        if not norm or norm in covered or norm in seen:
+            continue
+        seen.add(norm)
+        filtered.append(item)
+    return filtered
+
+
+def is_aggregator_search_url(url: str) -> bool:
+    """Return True if URL points to a job-board search/category index rather than a single posting."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    host = (parsed.netloc or "").lower()
+    path_lower = (parsed.path or "").lower()
+    query_lower = (parsed.query or "").lower()
+
+    if "indeed." in host and (path_lower.startswith("/q-") or path_lower.startswith("/jobs")):
+        return True
+    if "ziprecruiter." in host and path_lower.startswith("/jobs/") and "jid=" not in query_lower and "lk=" not in query_lower:
+        return True
+    if "linkedin." in host and (
+        path_lower.startswith("/jobs/search")
+        or (path_lower.startswith("/jobs/") and "/jobs/view/" not in path_lower)
+    ):
+        return True
+    if "glassdoor." in host and "-jobs-srch" in path_lower:
+        return True
+    if "naukri." in host and path_lower.endswith("-jobs") and "job-listings" not in path_lower:
+        return True
+    return False
 
 
 class CSVJobStore:
@@ -85,9 +231,20 @@ class CSVJobStore:
         missing_skills: List[str] | str,
         reason: str,
         posted_date: str = "",
+        profile: Optional[Dict[str, Any]] = None,
+        reject_aggregator_urls: bool = False,
     ) -> Dict[str, Any]:
         """Save a job posting if score >= threshold and URL is not a duplicate."""
         clean_url = url.strip()
+
+        if reject_aggregator_urls and is_aggregator_search_url(clean_url):
+            return {
+                "status": "rejected",
+                "message": (
+                    f"URL '{clean_url}' is an aggregate search/listing index page, not an individual job posting. "
+                    "Scrape and save a direct job posting URL instead."
+                ),
+            }
 
         # 1. Enforce threshold rule (Spec Section 5.2 & 5.4)
         if match_score < self.threshold:
@@ -107,12 +264,23 @@ class CSVJobStore:
                 "message": f"URL '{clean_url}' already exists in {self.csv_path.name} (duplicate skipped).",
             }
 
+        sanitized_missing: List[str] | str = missing_skills
+        if profile is not None:
+            sanitized_missing = filter_missing_skills(
+                missing_skills,
+                candidate_skills=profile.get("skills", []) or [],
+                target_roles=profile.get("target_roles", []) or [],
+                matched_skills=matched_skills,
+            )
+
         # Normalize skills into strings
         matched_str = (
             ", ".join(matched_skills) if isinstance(matched_skills, list) else str(matched_skills)
         )
         missing_str = (
-            ", ".join(missing_skills) if isinstance(missing_skills, list) else str(missing_skills)
+            ", ".join(sanitized_missing)
+            if isinstance(sanitized_missing, list)
+            else str(sanitized_missing)
         )
         saved_at = datetime.now().isoformat()
 
@@ -180,7 +348,7 @@ def save_job_to_csv(
        - location: Job location or 'Remote'.
        - match_score: Integer score from 0 to 100 based on fit with candidate profile.
        - matched_skills: List of skills present in both candidate profile and job requirements.
-       - missing_skills: List of skills the job requires that candidate lacks.
+       - missing_skills: List of skills explicitly required by the job posting that the candidate lacks (NEVER include skills from the candidate's own profile).
        - reason: 1-2 sentence explanation of the match score.
        - posted_date: Date posted if mentioned, else empty string.
     """

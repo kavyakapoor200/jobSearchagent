@@ -431,3 +431,82 @@ async def test_runguard_max_search_calls_cap():
     scraped = await guarded_scrape.ainvoke({"url": "https://example.com/job/1"})
     assert scraped == "Scraped https://example.com/job/1"
     assert scrape_hits == 1
+
+
+def test_build_system_prompt_includes_all_skills_and_anti_inversion_rules(tmp_path):
+    """Verify build_system_prompt does not truncate past 35 skills and warns against inverting missing_skills."""
+    import json
+    from jobsearchagent.agent import build_system_prompt
+
+    skills = [f"Skill{i}" for i in range(1, 40)]
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "target_roles": ["AI Engineer", "RAG Engineer"],
+                "skills": skills,
+                "years_experience": 0.7,
+                "max_experience_years": 2.0,
+                "locations": ["Chennai", "Remote"],
+                "include_keywords": ["LangGraph"],
+                "exclude_keywords": ["Senior"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    prompt = build_system_prompt(profile_path=profile_path)
+    assert "Skill37" in prompt
+    assert "Skill39" in prompt
+    assert "0.7 years" in prompt
+    assert "Include Keywords: LangGraph" in prompt
+    assert "Exclude Keywords: Senior" in prompt
+    assert "NEVER list the candidate's own profile skills" in prompt
+
+
+def test_agent_sanitize_parsed_jobs_strips_candidate_skills(tmp_path):
+    """Verify _sanitize_parsed_jobs removes candidate skills and aliases from missing_skills."""
+    import json
+
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "target_roles": ["AI Engineer", "RAG Engineer"],
+                "skills": [
+                    "Python",
+                    "LangChain",
+                    "LangGraph",
+                    "FastAPI",
+                    "Docker",
+                    "AWS",
+                    "GitHub Actions",
+                    "CI/CD",
+                    "Prometheus",
+                    "RAGAS",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    agent = JobSearchAgent(profile_path=profile_path, enable_langfuse=False)
+    cleaned = agent._sanitize_parsed_jobs(
+        [
+            {
+                "title": "Junior LLM Engineer",
+                "matched_skills": ["LLM", "Python (implied)"],
+                "missing_skills": [
+                    "LangChain",
+                    "LangGraph",
+                    "RAG",
+                    "FastAPI",
+                    "Docker",
+                    "AWS",
+                    "CI/CD",
+                    "Prometheus",
+                    "Kubernetes",
+                ],
+            }
+        ]
+    )
+    assert cleaned[0]["missing_skills"] == ["Kubernetes"]

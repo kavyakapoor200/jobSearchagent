@@ -19,6 +19,19 @@ from jobsearchagent.csv_tools import CSVJobStore, DEFAULT_CSV_PATH, SAVE_THRESHO
 csv_path = os.getenv("JOB_CSV_PATH", str(DEFAULT_CSV_PATH))
 store = CSVJobStore(csv_path=csv_path, threshold=SAVE_THRESHOLD)
 
+
+def _load_active_profile() -> dict | None:
+    raw_path = os.getenv("JOB_PROFILE_PATH", "").strip()
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+    return None
+
 mcp = FastMCP("JobStore")
 
 
@@ -40,13 +53,13 @@ def save_job_to_csv(
     1. ONLY call this tool if match_score >= 60.
     2. Rejects scores below 60 and prevents duplicate URLs automatically.
     3. Args:
-       - url: Direct URL of the job posting (used as unique key).
+       - url: Direct URL of an individual job posting (NEVER an aggregate search/listing index URL).
        - title: Job title.
        - company: Company name.
        - location: Job location or 'Remote'.
        - match_score: Integer score from 0 to 100 based on fit with candidate profile.
        - matched_skills: List of skills present in both candidate profile and job requirements.
-       - missing_skills: List of skills the job requires that candidate lacks.
+       - missing_skills: List of skills explicitly required by the job posting that the candidate lacks (NEVER include skills from the candidate's own profile).
        - reason: 1-2 sentence explanation of the match score.
        - posted_date: Date posted if mentioned, else empty string.
     """
@@ -60,6 +73,8 @@ def save_job_to_csv(
         missing_skills=missing_skills,
         reason=reason,
         posted_date=posted_date,
+        profile=_load_active_profile(),
+        reject_aggregator_urls=True,
     )
     return json.dumps(result)
 

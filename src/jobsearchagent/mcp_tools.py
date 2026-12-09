@@ -17,13 +17,15 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlparse
 
 from dotenv import load_dotenv
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from pydantic import BaseModel, Field
 
+from jobsearchagent.csv_tools import compute_skill_match, is_aggregator_search_url
 from jobsearchagent.observability import create_langfuse_handler, observe_span
 
 logger = logging.getLogger("jobsearchagent.mcp_tools")
@@ -58,13 +60,24 @@ class FirecrawlSearchInput(BaseModel):
 
 class ParsedJobDetails(BaseModel):
     """Structured job specifications extracted from raw job description markdown."""
-    title: str = Field(description="Exact Job Title")
+    title: str = Field(description="Exact Job Title (or page heading if listing page)")
     company: Optional[str] = Field(default=None, description="Company Name")
     location: Optional[str] = Field(default=None, description="Job Location or 'Remote'")
     experience_years: Optional[float] = Field(default=None, description="Minimum years of experience required (e.g. 1.0, 2.5, 3.0, 0 for entry level)")
     experience_level: Optional[str] = Field(default=None, description="Junior/Entry, Mid-level, Senior, or Lead")
-    required_skills: List[str] = Field(default_factory=list, description="List of explicitly required technical skills and tools")
+    required_skills: List[str] = Field(
+        default_factory=list,
+        description=(
+            "List of technical skills, frameworks, and tools required by this role — "
+            "including skills implied inside prose paragraphs (e.g. 'containerized services' -> Docker, "
+            "'retrieval pipelines' -> RAG, 'RESTful APIs' -> REST APIs). Return empty list if none mentioned."
+        ),
+    )
     summary: str = Field(default="", description="1-2 sentence core responsibilities summary")
+    is_aggregator_page: bool = Field(
+        default=False,
+        description="True ONLY if the page is a multi-job search results directory or category listing rather than a single job posting.",
+    )
 
 
 def extract_job_details_llm(cleaned_markdown: str) -> Optional[ParsedJobDetails]:
@@ -92,7 +105,12 @@ def extract_job_details_llm(cleaned_markdown: str) -> Optional[ParsedJobDetails]
             handler = create_langfuse_handler()
             invoke_config = {"callbacks": [handler]} if handler is not None else None
             parsed = extractor.invoke(
-                f"Extract structured job specifications from this job posting:\n\n{snippet}",
+                "Extract structured job specifications from this job posting. "
+                "Include technical skills mentioned both in bullet lists and inside prose paragraphs "
+                "(e.g. containerized microservices -> Docker, vector retrieval pipelines -> RAG, "
+                "RESTful web services -> REST APIs). Set is_aggregator_page=True only if the text "
+                "is a search-results list of many unrelated jobs rather than one specific role:\n\n"
+                f"{snippet}",
                 config=invoke_config,
             )
             if span is not None and parsed is not None:
@@ -121,9 +139,119 @@ TOOL_SCHEMAS: Dict[str, tuple[type[BaseModel], str]] = {
 }
 
 
-def normalize_tool_output(tool_name: str, raw_str: str) -> str:
+_NON_JOB_LINK_HINTS = (
+    "privacy",
+    "terms",
+    "cookie",
+    "login",
+    "signin",
+    "sign-in",
+    "signup",
+    "sign-up",
+    "register",
+    "pricing",
+    "support",
+    "help",
+    "faq",
+    "about-us",
+    "contact",
+    "facebook.com",
+    "twitter.com",
+    "x.com/",
+    "instagram.com",
+    "youtube.com",
+)
+
+_JOB_LINK_HINTS = (
+    "viewjob",
+    "/jobs/view",
+    "/job/",
+    "/jobs/",
+    "/careers/",
+    "greenhouse.io",
+    "lever.co",
+    "workable.com",
+    "ashbyhq.com",
+    "smartrecruiters.com",
+    "myworkdayjobs.com",
+    "applyx.in/jobs",
+    "engineer",
+    "developer",
+    "intern",
+    "ai",
+    "llm",
+    "ml",
+    "rag",
+)
+
+
+def _extract_direct_job_links_from_markdown(
+    raw_markdown: str,
+    *,
+    base_url: str = "",
+    limit: int = 6,
+) -> List[Tuple[str, str]]:
+    """Extract direct individual job URLs from markdown BEFORE link stripping removes them."""
+    if not raw_markdown:
+        return []
+
+    candidates: List[Tuple[int, str, str]] = []
+    seen_urls: set[str] = set()
+    pattern = re.compile(r"(?<!!)\[([^\]]{3,120})\]\(([^)\s]+)\)")
+
+    for match in pattern.finditer(raw_markdown):
+        label = re.sub(r"\s+", " ", match.group(1)).strip()
+        href = match.group(2).strip().rstrip(".,;")
+        if not href or href.startswith("#") or href.startswith("mailto:") or href.startswith("javascript:"):
+            continue
+        if href.startswith("/") and base_url:
+            href = urljoin(base_url, href)
+        if not href.startswith(("http://", "https://")):
+            continue
+        if href in seen_urls or is_aggregator_search_url(href):
+            continue
+
+        combined_lower = f"{label} {href}".lower()
+        if any(bad in combined_lower for bad in _NON_JOB_LINK_HINTS):
+            continue
+
+        score = sum(1 for hint in _JOB_LINK_HINTS if hint in combined_lower)
+        if score == 0:
+            continue
+        seen_urls.add(href)
+        candidates.append((score, label, href))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [(label, url) for _, label, url in candidates[:limit]]
+
+
+def _load_profile_for_match(profile_path: Optional[Path | str] = None) -> Optional[Dict[str, Any]]:
+    """Load candidate profile only when explicitly configured via profile_path or JOB_PROFILE_PATH."""
+    raw = str(profile_path) if profile_path is not None else os.getenv("JOB_PROFILE_PATH", "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def normalize_tool_output(
+    tool_name: str,
+    raw_str: str,
+    *,
+    source_url: str = "",
+    profile_path: Optional[Path | str] = None,
+) -> str:
     """Normalize and trim tool outputs to keep token usage well within Groq rate limits."""
     text = raw_str
+
+    if text.startswith("# **Aggregator / Search Listing Page"):
+        return text
 
     # Extract inner text if wrapped in MCP Content blocks
     if text.startswith("[{") and "'text'" in text:
@@ -149,7 +277,10 @@ def normalize_tool_output(tool_name: str, raw_str: str) -> str:
                     location = it.get("location") or "Location not specified"
                     url = it.get("url") or ""
                     desc = (it.get("description") or it.get("snippet") or "")[:120].replace("\n", " ")
-                    lines.append(f"{i}. {title}{company_str} ({location})\n   URL: {url}\n   Summary: {desc}...")
+                    entry = f"{i}. {title}{company_str} ({location})\n   URL: {url}\n   Summary: {desc}..."
+                    if is_aggregator_search_url(url):
+                        entry += "\n   Note: Listing/search page — scrape to extract direct job links inside (do NOT save this parent URL)."
+                    lines.append(entry)
                 return "\n".join(lines)
             elif "markdown" in data and data["markdown"]:
                 text = str(data["markdown"])
@@ -164,6 +295,13 @@ def normalize_tool_output(tool_name: str, raw_str: str) -> str:
     except Exception:
         pass
 
+    # Extract direct job links BEFORE stripping markdown links (critical for aggregate listing pages)
+    extracted_job_links = (
+        _extract_direct_job_links_from_markdown(text, base_url=source_url)
+        if tool_name == "firecrawl_scrape"
+        else []
+    )
+
     # Stage 1: Regex Border Sanitation (The Broom)
     text = re.sub(r"!\[.*?\]\(.*?\)", "", text)
     text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
@@ -173,8 +311,25 @@ def normalize_tool_output(tool_name: str, raw_str: str) -> str:
     clean_text = text[:5500]
 
     if tool_name == "firecrawl_scrape":
+        url_is_aggregator = is_aggregator_search_url(source_url)
         # Stage 2: Fast LLM Structured Extractor (The Brain)
         parsed = extract_job_details_llm(clean_text)
+
+        if url_is_aggregator or (parsed is not None and parsed.is_aggregator_page):
+            heading = parsed.title if (parsed and parsed.title) else "Job Search Results"
+            lines = [
+                f"# **Aggregator / Search Listing Page (DO NOT score or save this URL): {heading}**",
+                f"- **Listing URL:** {source_url or 'Unknown'}",
+            ]
+            if extracted_job_links:
+                lines.append("- **Direct Job Postings Found Inside:**")
+                for idx, (job_label, job_url) in enumerate(extracted_job_links, 1):
+                    lines.append(f"  {idx}. {job_label} | URL: {job_url}")
+                lines.append("- **Next Step:** Scrape one or more of the direct job URLs above to read the full JD and evaluate it.")
+            else:
+                lines.append("- **Next Step:** No direct individual job links were exposed on this listing page. Search for or scrape a direct job posting URL instead.")
+            return "\n".join(lines)
+
         if parsed and parsed.title:
             skills_str = ", ".join(parsed.required_skills) if parsed.required_skills else "None explicitly listed"
             exp_str = f"{parsed.experience_years} years" if parsed.experience_years is not None else "Not explicitly stated"
@@ -189,12 +344,30 @@ def normalize_tool_output(tool_name: str, raw_str: str) -> str:
                 f"- **Required Technical Skills:** {skills_str}",
                 f"- **Role Summary:** {parsed.summary}",
             ]
+
+            profile = _load_profile_for_match(profile_path=profile_path)
+            if profile is not None and parsed.required_skills:
+                matched, missing = compute_skill_match(
+                    parsed.required_skills,
+                    candidate_skills=profile.get("skills", []) or [],
+                    target_roles=profile.get("target_roles", []) or [],
+                )
+                matched_disp = ", ".join(matched) if matched else "None"
+                missing_disp = ", ".join(missing) if missing else "None"
+                spec_lines.append(
+                    f"- **Deterministic Skill Match (vs Candidate Profile):** Matched: {matched_disp} | Missing Required: {missing_disp}"
+                )
+
             return "\n".join(spec_lines)
 
     return clean_text
 
 
-def wrap_cached_tool(tool: BaseTool, fixtures_dir: Path = DEFAULT_FIXTURES_DIR) -> BaseTool:
+def wrap_cached_tool(
+    tool: BaseTool,
+    fixtures_dir: Path = DEFAULT_FIXTURES_DIR,
+    profile_path: Optional[Path | str] = None,
+) -> BaseTool:
     """Wraps an MCP tool with JSON fixture caching and compact schemas to prevent burning API credits."""
     fixtures_dir.mkdir(parents=True, exist_ok=True)
 
@@ -210,18 +383,29 @@ def wrap_cached_tool(tool: BaseTool, fixtures_dir: Path = DEFAULT_FIXTURES_DIR) 
 
     async def _arun(**kwargs: Any) -> str:
         cache_file = _get_cache_path(kwargs)
+        source_url = str(kwargs.get("url") or "")
         if cache_file.exists():
             print(f"  [CACHE HIT] Loaded fixture: {cache_file.name}")
             data = json.loads(cache_file.read_text(encoding="utf-8"))
             res = data.get("result", "")
-            return normalize_tool_output(tool.name, res)
+            return normalize_tool_output(
+                tool.name,
+                res,
+                source_url=source_url,
+                profile_path=profile_path,
+            )
 
         print(f"  [CACHE MISS] Calling live tool {tool.name}...")
         raw_result = await tool.ainvoke(kwargs)
         raw_result_str = str(raw_result)
 
         # Normalize and trim to prevent token limits
-        normalized_result = normalize_tool_output(tool.name, raw_result_str)
+        normalized_result = normalize_tool_output(
+            tool.name,
+            raw_result_str,
+            source_url=source_url,
+            profile_path=profile_path,
+        )
 
         cache_file.write_text(
             json.dumps({"tool": tool.name, "args": kwargs, "result": normalized_result}, indent=2),
@@ -281,6 +465,7 @@ async def load_mcp_agent_tools(
     fixtures_dir: Path = DEFAULT_FIXTURES_DIR,
     target_firecrawl_tools: Optional[set[str]] = None,
     firecrawl_transport: Optional[str] = None,
+    profile_path: Optional[Path | str] = None,
 ) -> List[BaseTool]:
     """Connect to Firecrawl MCP (Streamable HTTP by default) and JobStore FastMCP (stdio)."""
     api_key = os.getenv("FIRECRAWL_API_KEY", "").strip()
@@ -327,6 +512,9 @@ async def load_mcp_agent_tools(
         jobstore_env = {k: v for k, v in os.environ.items() if k.upper() in needed_env_keys}
         if csv_path:
             jobstore_env["JOB_CSV_PATH"] = str(csv_path)
+        resolved_profile = str(profile_path) if profile_path else os.getenv("JOB_PROFILE_PATH", "").strip()
+        if resolved_profile:
+            jobstore_env["JOB_PROFILE_PATH"] = resolved_profile
         logger.info("Spawning JobStore FastMCP subprocess: %s -m jobsearchagent.mcp_jobstore_server (stdio)", sys.executable)
         connections["jobstore"] = {
             "transport": "stdio",
@@ -346,7 +534,7 @@ async def load_mcp_agent_tools(
     tools: List[BaseTool] = []
     for t in raw_tools:
         if t.name in target_firecrawl_tools:
-            tools.append(wrap_cached_tool(t, fixtures_dir=fixtures_dir))
+            tools.append(wrap_cached_tool(t, fixtures_dir=fixtures_dir, profile_path=profile_path))
         elif t.name in ("save_job_to_csv", "read_saved_jobs"):
             tools.append(t)
 

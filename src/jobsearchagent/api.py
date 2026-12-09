@@ -35,7 +35,12 @@ from jobsearchagent.auth import (
     AuthStore,
     WorkspaceContext,
 )
-from jobsearchagent.csv_tools import CSVJobStore, DEFAULT_CSV_PATH, SAVE_THRESHOLD
+from jobsearchagent.csv_tools import (
+    CSVJobStore,
+    DEFAULT_CSV_PATH,
+    SAVE_THRESHOLD,
+    filter_missing_skills,
+)
 from jobsearchagent.observability import is_langfuse_configured
 from jobsearchagent.profile_builder import (
     UserProfile,
@@ -702,16 +707,34 @@ def create_app(
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
 
+    def _load_ws_profile(ws: WorkspaceContext) -> Optional[Dict[str, Any]]:
+        if ws.profile_path.exists():
+            try:
+                data = json.loads(ws.profile_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else None
+            except Exception:
+                return None
+        return None
+
     @app.get("/api/jobs")
     async def list_jobs(request: Request) -> Dict[str, Any]:
         ws = _resolve_workspace(request)
         assert ws is not None
         store = CSVJobStore(csv_path=ws.csv_path)
         jobs = store.read_saved_jobs()
+        ws_profile = _load_ws_profile(ws)
         # Reverse so newest saved jobs appear first
         jobs_newest = list(reversed(jobs))
         scores: List[int] = []
         for row in jobs_newest:
+            if ws_profile is not None and row.get("missing_skills"):
+                cleaned_missing = filter_missing_skills(
+                    row.get("missing_skills", ""),
+                    candidate_skills=ws_profile.get("skills", []) or [],
+                    target_roles=ws_profile.get("target_roles", []) or [],
+                    matched_skills=row.get("matched_skills", ""),
+                )
+                row["missing_skills"] = ", ".join(cleaned_missing)
             try:
                 scores.append(int(float(row.get("match_score", 0))))
             except (TypeError, ValueError):
@@ -739,6 +762,7 @@ def create_app(
             missing_skills=payload.missing_skills,
             reason=payload.reason,
             posted_date=payload.posted_date,
+            profile=_load_ws_profile(ws),
         )
 
     @app.get("/api/jobs/export")
@@ -803,6 +827,20 @@ def create_app(
                     thread_id=payload.thread_id,
                 )
 
+            ws_profile = _load_ws_profile(ws)
+            if ws_profile is not None and result.get("jobs"):
+                sanitized_jobs = []
+                for job in result["jobs"]:
+                    clean_job = dict(job)
+                    clean_job["missing_skills"] = filter_missing_skills(
+                        clean_job.get("missing_skills", []),
+                        candidate_skills=ws_profile.get("skills", []) or [],
+                        target_roles=ws_profile.get("target_roles", []) or [],
+                        matched_skills=clean_job.get("matched_skills", []),
+                    )
+                    sanitized_jobs.append(clean_job)
+                result = {**result, "jobs": sanitized_jobs}
+
             if should_auto_save and not payload.require_save_approval and not result.get("interrupted"):
                 store = CSVJobStore(csv_path=ws.csv_path, threshold=SAVE_THRESHOLD)
                 auto_saved = 0
@@ -826,6 +864,8 @@ def create_app(
                         matched_skills=job.get("matched_skills") or [],
                         missing_skills=job.get("missing_skills") or [],
                         reason=str(job.get("reason") or ""),
+                        profile=ws_profile,
+                        reject_aggregator_urls=True,
                     )
                     if save_res.get("status") == "saved":
                         auto_saved += 1

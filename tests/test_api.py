@@ -468,3 +468,100 @@ def test_auto_save_persists_qualifying_jobs_without_llm_tool_calls(monkeypatch, 
     saved = client.get("/api/jobs").json()
     assert saved["total"] == 1
     assert saved["jobs"][0]["url"] == "https://example.com/good-role"
+
+
+def test_auto_save_skips_aggregator_urls_and_sanitizes_missing_skills(monkeypatch, tmp_path):
+    """Verify aggregator search URLs are never auto-saved and candidate skills are stripped from missing_skills."""
+    import asyncio
+    from jobsearchagent.profile_builder import UserProfile
+
+    csv_path = tmp_path / "filtered_jobs.csv"
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(
+        UserProfile(
+            target_roles=["AI Engineer", "RAG Engineer"],
+            skills=["Python", "LangChain", "LangGraph", "FastAPI", "Docker", "AWS", "CI/CD", "Prometheus", "RAGAS"],
+            locations=["Chennai", "Remote"],
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("JOB_CSV_PATH", str(csv_path))
+    monkeypatch.setenv("JOB_PROFILE_PATH", str(profile_path))
+
+    # Pre-seed an existing CSV row with inverted missing_skills to test GET /api/jobs sanitization too
+    seed_store = CSVJobStore(csv_path=csv_path)
+    seed_store.save_job(
+        url="https://applyx.in/jobs/10719",
+        title="Junior AI Engineer",
+        company="Luxoft",
+        location="Chennai",
+        match_score=70,
+        matched_skills=["AI"],
+        missing_skills=["LangChain", "Docker", "Kubernetes"],
+        reason="Existing row",
+    )
+
+    mock_agent = AsyncMock()
+    mock_agent.aclose = AsyncMock()
+    mock_agent.arun.return_value = {
+        "answer": "Evaluated 3 items.",
+        "jobs": [
+            {
+                "url": "https://www.ziprecruiter.com/Jobs/Llm-Engineer-Junior",
+                "title": "Junior LLM Engineer (Remote)",
+                "company": "ZipRecruiter",
+                "location": "Remote",
+                "match_score": 72,
+                "matched_skills": ["LLM", "Python"],
+                "missing_skills": ["LangChain", "Docker"],
+                "reason": "Aggregator page.",
+            },
+            {
+                "url": "https://uk.indeed.com/q-junior-llm-engineer-l-remote-jobs.html",
+                "title": "Junior LLM Engineer (Remote)",
+                "company": "Indeed",
+                "location": "Remote",
+                "match_score": 78,
+                "matched_skills": ["LLM"],
+                "missing_skills": ["FastAPI", "AWS"],
+                "reason": "Search page.",
+            },
+            {
+                "url": "https://in.linkedin.com/jobs/view/junior-ai-engineer-at-caliberfocus-inc-4319431648",
+                "title": "Junior AI Engineer",
+                "company": "CaliberFocus, Inc.",
+                "location": "Chennai",
+                "match_score": 75,
+                "matched_skills": ["AI"],
+                "missing_skills": ["LangChain", "LangGraph", "RAG", "FastAPI", "Docker", "AWS", "CI/CD", "Prometheus", "Rust"],
+                "reason": "Direct LinkedIn posting.",
+            },
+        ],
+        "tool_calls": [],
+        "thread_id": "thread-auto-2",
+        "interrupted": False,
+    }
+
+    manager = AgentRuntimeManager(csv_path=csv_path, checkpoint_path=tmp_path / "checkpoints.db")
+    manager._agents[(False, True)] = mock_agent
+    manager._locks[(False, True)] = asyncio.Lock()
+
+    app = create_app(frontend_dist_dir=tmp_path / "missing_dist", runtime_manager=manager, require_auth=False)
+    client = TestClient(app)
+
+    res = client.post(
+        "/api/agent/run",
+        json={"question": "give me 5 jobs", "auto_save": True, "require_save_approval": False},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["auto_saved_count"] == 1
+    assert body["jobs"][2]["missing_skills"] == ["Rust"]
+
+    saved = client.get("/api/jobs").json()
+    assert saved["total"] == 2
+    urls = [j["url"] for j in saved["jobs"]]
+    assert "https://www.ziprecruiter.com/Jobs/Llm-Engineer-Junior" not in urls
+    assert "https://uk.indeed.com/q-junior-llm-engineer-l-remote-jobs.html" not in urls
+    assert saved["jobs"][0]["missing_skills"] == "Rust"
+    assert saved["jobs"][1]["missing_skills"] == "Kubernetes"

@@ -118,3 +118,81 @@ def test_normalize_tool_output_search_returns_top_six_with_compact_summaries():
     assert "6. AI Engineer 6 at Corp6" in output
     assert "7. AI Engineer 7" not in output
     assert ("X" * 121) not in output
+
+
+def test_normalize_tool_output_extracts_direct_links_from_aggregator_scrape(monkeypatch):
+    """Verify scraping an aggregate listing preserves child direct job URLs and flags parent as non-saveable."""
+    monkeypatch.setattr(
+        mcp_tools,
+        "extract_job_details_llm",
+        lambda _text: mcp_tools.ParsedJobDetails(
+            title="Junior LLM Engineer Jobs",
+            required_skills=[],
+            summary="Search results listing.",
+            is_aggregator_page=True,
+        ),
+    )
+
+    raw_markdown = "\n".join(
+        [
+            "# Junior LLM Engineer Jobs (Remote)",
+            "- [Junior AI Engineer at Acme AI](/viewjob?jk=abc111)",
+            "- [LLM Engineer at NovaLabs](https://uk.indeed.com/viewjob?jk=def222)",
+            "- [Privacy Policy](https://uk.indeed.com/legal)",
+            "- [All Remote Jobs](https://uk.indeed.com/q-remote-jobs.html)",
+        ]
+    )
+
+    output = mcp_tools.normalize_tool_output(
+        "firecrawl_scrape",
+        raw_markdown,
+        source_url="https://uk.indeed.com/q-junior-llm-engineer-l-remote-jobs.html",
+    )
+
+    assert "Aggregator / Search Listing Page (DO NOT score or save this URL)" in output
+    assert "https://uk.indeed.com/viewjob?jk=abc111" in output
+    assert "https://uk.indeed.com/viewjob?jk=def222" in output
+    assert "Privacy Policy" not in output
+    assert "q-remote-jobs.html" not in output
+
+
+def test_normalize_tool_output_appends_deterministic_skill_match(monkeypatch, tmp_path):
+    """Verify firecrawl_scrape attaches deterministic Matched/Missing breakdown when profile_path exists."""
+    import json
+
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "target_roles": ["AI Engineer", "RAG Engineer"],
+                "skills": ["Python", "LangChain", "LangGraph", "FastAPI", "Docker", "AWS", "RAGAS"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        mcp_tools,
+        "extract_job_details_llm",
+        lambda _text: mcp_tools.ParsedJobDetails(
+            title="Junior AI Engineer",
+            company="NovaLabs",
+            location="Remote",
+            experience_years=1.0,
+            experience_level="Junior",
+            required_skills=["Python", "LangGraph", "RAG", "Kubernetes"],
+            summary="Build agentic RAG pipelines.",
+            is_aggregator_page=False,
+        ),
+    )
+
+    output = mcp_tools.normalize_tool_output(
+        "firecrawl_scrape",
+        "Junior AI Engineer JD text",
+        source_url="https://novalabs.ai/jobs/1",
+        profile_path=profile_path,
+    )
+
+    assert "Deterministic Skill Match (vs Candidate Profile):" in output
+    assert "Matched: Python, LangGraph, RAG" in output
+    assert "Missing Required: Kubernetes" in output
