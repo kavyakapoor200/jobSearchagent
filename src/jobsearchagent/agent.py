@@ -1017,6 +1017,16 @@ class JobSearchAgent:
                 target_roles=target_roles,
                 matched_skills=clean_job.get("matched_skills", []),
             )
+            if not str(clean_job.get("reason") or "").strip():
+                matched_cnt = len(clean_job.get("matched_skills") or [])
+                missing_cnt = len(clean_job.get("missing_skills") or [])
+                score = clean_job.get("match_score")
+                score_note = f"Score {score}/100: " if score is not None else ""
+                loc_note = f" in {clean_job['location']}" if clean_job.get("location") else ""
+                clean_job["reason"] = (
+                    f"{score_note}Matches {matched_cnt} required skill(s)"
+                    f"{loc_note} with {missing_cnt} missing skill(s)."
+                )
             sanitized.append(clean_job)
         return sanitized
 

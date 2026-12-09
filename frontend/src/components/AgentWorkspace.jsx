@@ -501,9 +501,12 @@ export default function AgentWorkspace({
                                 </span>
                               )}
                               {job.experience && (
-                                <span className="inline-flex items-center gap-1">
-                                  <Clock className="h-3.5 w-3.5 text-slate-500" />
-                                  {job.experience}
+                                <span
+                                  title="Required Experience"
+                                  className="inline-flex items-center gap-1"
+                                >
+                                  <Briefcase className="h-3.5 w-3.5 text-slate-500" />
+                                  Exp: {job.experience}
                                 </span>
                               )}
                             </div>

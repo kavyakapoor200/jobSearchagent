@@ -510,6 +510,7 @@ def test_agent_sanitize_parsed_jobs_strips_candidate_skills(tmp_path):
         ]
     )
     assert cleaned[0]["missing_skills"] == ["Kubernetes"]
+    assert "Matches 2 required skill(s)" in cleaned[0]["reason"]
 
 
 @pytest.mark.asyncio
